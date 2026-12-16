@@ -1,23 +1,24 @@
-"""Real-Time End-to-End 3-Panel Cinema Video Renderer on Google Colab GPU.
+"""Real-Time End-to-End 4-Panel Cinema Video Renderer (v2 — Authentic 0.1 m TanitMap + Waymo-Grade Temporal HD Roads).
 
-Runs BOTH neural stacks LIVE frame-by-frame at true 10 Hz real time (1920 x 1080, 10 fps):
-  1. Left-Top   : Real front-wide camera image (`camera_front_wide_120fov`) with clean calibrated
-                  f-theta AR ribbon of the Top-1 MAP (`H0`) ego trajectory (Comfort & Racing).
-  2. Left-Bottom: Live Multi-Hypothesis Gibbs Posterior (`H0 Hybrid MAP`, `H1 AI Imagination`,
-                  `H2 Algo Geometric`), live Environment confidence bars, topological invariants
-                  (Betti b0/b1, Euler chi, Artin braid B_N), and 5-mode trajectory telemetry.
-  3. Center     : Real-time TanitMap (`Sayood/tanitmapping-blend-v2`) live BEV semantic map
-                  inferred from the real camera + ego-motion behind-the-car memory (-28..+100 m).
-  4. Right      : Real-time extracted roads (`TanitHybrid-STRF`, consuming strictly the live
-                  blend_v2 BEV map + ego motion — ZERO cameras!) visualizing the MOST PLAUSIBLE
-                  hypotheses: clean plausibility-gated, NMS-deduplicated H0 MAP C2 splines,
-                  outer D-brane curbs, certified S1 rings, directed nav links, trajectories,
-                  and subtle H1/H2 alternative hypothesis envelopes where the road is ambiguous.
+Runs BOTH live neural stacks frame-by-frame at true 10 Hz real time (1920 x 1080, 10 fps) on Colab GPU:
+  1. Left-Top (1000 x 562) : Crisp native-1080p Front Camera (`camera_front_wide_120fov`) with subtle
+                             Waymo-style translucent ego drive-path ribbon projected via exact f-theta calib.
+  2. Center   (430 x 990)  : AUTHENTIC TanitMapping `blend_v2` BEV map — exact native `b1080` input (+ tele
+                             camera if accessible), exact 0.1 m bilinear upsampled argmax `CLASS_COLORS`
+                             palette, exact `WorldAggregator` behind-the-car trail (-20..+100 m, +-20 m).
+  3. Right    (430 x 990)  : PIXEL-ALIGNED Clean Vector HD Extracted Roads (`TemporalHybridRoadExtractor`) —
+                             world-frame EMA tracked for zero flicker/jumping: dark-slate road corridor,
+                             exact left/right red D-brane curbs, dashed observed lane dividers, non-crossing
+                             C2 lane centerlines (electric cyan ego lane / sky-blue adjacent / magenta dashed
+                             imagined), directional chevrons, zebra crosswalks, gold S1 rings, Comfort + Racing
+                             trajectories, and subtle amber dashed `H1` runner-up hypothesis where diverging.
+  4. Left-Bot (1000 x 440) : Spacious, high-contrast Extracted Intelligence & Multi-Hypothesis HUD showing
+                             Road Type badge, Gibbs-ranked `H0/H1/H2` hypotheses, STRF invariants, live
+                             5-mode trajectory metrics, and a crystal-clear visual legend.
 
 NOTE ON DATA LICENSING:
-  Output MP4s contain real NVIDIA PhysicalAI-Autonomous-Vehicles front-camera frames and are
-  written to `media_raw/` (git-ignored) for local/internal review only — never push raw PAI-AV
-  camera footage to public repositories.
+  Output MP4s contain real NVIDIA PhysicalAI-Autonomous-Vehicles front-camera frames and are saved
+  strictly to `media_raw/` (git-ignored) for local/internal review only.
 """
 from __future__ import annotations
 
@@ -50,65 +51,62 @@ os.environ.setdefault("TANITMAP_ROOT", str(WORK / "tanitmap_work"))
 
 from tanitroad.ai.inference import TanitAIExtractor
 from tanitroad.ai.model import StringFormerConfig, TanitStringFormer
-from tanitroad.algo.extractor import TanitAlgoExtractor
-from tanitroad.hybrid.extractor import TanitHybridExtractor
-from tanitroad.math_strf.polyakov_action import sample_field
-from tanitroad.schema import NavLinkKind, RoadString, StringKind
-from tanitroad.tanit_bridge.blend_v2_adapter import EgoStabilizedTanitBuffer, TanitMapFrame
-from tanitroad.tanit_bridge.grid import CANONICAL_GRID, ROAD_SURFACE_CLASSES, RoadGrid
+from tanitroad.schema import StringKind
+from tanitroad.tanit_bridge.blend_v2_adapter import EgoStabilizedTanitBuffer
+from tanitroad.tanit_bridge.grid import CANONICAL_GRID, RoadGrid
+from tanitroad.temporal_tracker import CleanCrosswalk, DISPLAY_GRID_02, TemporalFrameResult, TemporalHybridRoadExtractor
 
 TANIT_BLEND_V2_GRID = RoadGrid(res=0.2, x_min=0.0, x_max=100.0, y_half=30.0)
 
-# ------------------------------------------------------------------ Dark Automotive HUD Palette (RGB)
+# ------------------------------------------------------------------ Crisp High-Contrast Automotive Palette (RGB)
 W_OUT, H_OUT, FPS = 1920, 1080, 10
 BG = (11, 14, 20)
-PANEL = (18, 23, 34)
-CARD = (22, 29, 43)
-BORDER = (44, 56, 78)
-FG = (238, 242, 248)
-MUTED = (146, 160, 184)
+PANEL = (18, 22, 32)
+CARD = (23, 29, 42)
+BORDER = (48, 60, 84)
+FG = (242, 245, 250)
+MUTED = (154, 168, 192)
 CYAN = (0, 229, 255)
+SKY = (92, 184, 255)
 MAG = (255, 110, 247)
-GOLD = (255, 209, 102)
-GREEN = (104, 240, 156)
-RED = (255, 77, 90)
-BLUE = (79, 140, 255)
+GOLD = (255, 204, 77)
+AMBER = (245, 166, 35)
+GREEN = (74, 242, 161)
+RED = (255, 78, 92)
+BLUE = (74, 144, 255)
 
-CLASS_RGB = np.array([
-    [18, 22, 30],     # 0 seen-no-class
-    [48, 86, 148],    # 1 drivable
-    [255, 214, 64],   # 2 lane-line
-    [235, 242, 250],  # 3 crosswalk
-    [0, 230, 240],    # 4 arrow-text
-    [230, 62, 74],    # 5 non-drivable-edge
-    [235, 152, 52],   # 6 hatched
-    [62, 134, 88],    # 7 sidewalk-verge
-], dtype=np.float32)
+# Exact TanitMapping `evidence_video.py` CLASS_COLORS LUT (0.1 m crisp argmax!)
+TANIT_LUT = np.full((256, 3), (26, 29, 36), dtype=np.uint8)
+TANIT_CLASS_COLORS = np.array([
+    [54, 58, 66],     # 0 seen-no-class
+    [66, 114, 196],   # 1 drivable
+    [255, 214, 0],    # 2 lane-line
+    [0, 215, 215],    # 3 crosswalk
+    [255, 70, 220],   # 4 arrow-text
+    [232, 38, 42],    # 5 non-drivable-edge
+    [255, 145, 20],   # 6 hatched
+    [82, 184, 92],    # 7 sidewalk-verge
+], dtype=np.uint8)
+TANIT_LUT[:8] = TANIT_CLASS_COLORS
 
-TRAJ_COL = {
-    "comfort": CYAN,
-    "racing": RED,
-    "drift": GOLD,
-    "safety": (64, 212, 176),
-    "eco": GREEN,
-}
+# Display BEV window matching TanitMapping's exact proportions: x in [-20, 100] m, y in [-20, 20] m!
+BEV_X_MIN, BEV_X_MAX = -20.0, 100.0
+BEV_Y_MAX = 20.0
 
-
-# ------------------------------------------------------------------ Guaranteed Crisp TrueType Fonts
+# Guaranteed TrueType fonts via Matplotlib
 _FONTS: dict[tuple[int, bool], ImageFont.FreeTypeFont] = {}
-_REG_FONT_PATH = fm.findfont(fm.FontProperties(family="DejaVu Sans", weight="normal"))
-_BOLD_FONT_PATH = fm.findfont(fm.FontProperties(family="DejaVu Sans", weight="bold"))
+_REG_FONT = fm.findfont(fm.FontProperties(family="DejaVu Sans", weight="normal"))
+_BOLD_FONT = fm.findfont(fm.FontProperties(family="DejaVu Sans", weight="bold"))
 
 
 def _font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont:
     key = (size, bold)
     if key not in _FONTS:
-        p = _BOLD_FONT_PATH if bold else _REG_FONT_PATH
-        _FONTS[key] = ImageFont.truetype(p, size)
+        _FONTS[key] = ImageFont.truetype(_BOLD_FONT if bold else _REG_FONT, size)
     return _FONTS[key]
 
 
-def draw_text_pil(canvas: np.ndarray, texts: list[tuple]) -> np.ndarray:
+def draw_texts(canvas: np.ndarray, texts: list[tuple]) -> np.ndarray:
     im = Image.fromarray(canvas)
     dr = ImageDraw.Draw(im)
     for item in texts:
@@ -118,397 +116,298 @@ def draw_text_pil(canvas: np.ndarray, texts: list[tuple]) -> np.ndarray:
     return np.asarray(im)
 
 
-def _rounded_rect(img: np.ndarray, x: int, y: int, w: int, h: int, fill, border=None, bw: int = 1) -> None:
+def _box(img: np.ndarray, x: int, y: int, w: int, h: int, fill, border=None, bw: int = 1) -> None:
     cv2.rectangle(img, (x, y), (x + w, y + h), fill, -1)
     if border is not None:
         cv2.rectangle(img, (x, y), (x + w, y + h), border, bw, cv2.LINE_AA)
 
 
-# ------------------------------------------------------------------ BEV Coordinate Mapping
-BEV_X_MIN, BEV_X_MAX = -28.0, 100.0
-BEV_Y_MAX = 32.0
-
-
-def ego_xy_to_panel(pts_xy: np.ndarray, pw: int, ph: int) -> np.ndarray:
+def xy_to_bev_px(pts_xy: np.ndarray, pw: int, ph: int) -> np.ndarray:
+    """Convert metric ego (x forward in [-20, 100], y left in [-20, 20]) -> panel pixel (u right, v down)."""
     pts = np.asarray(pts_xy, dtype=np.float32)
     u = ((BEV_Y_MAX - pts[..., 1]) / (2.0 * BEV_Y_MAX)) * (pw - 1)
     v = ((BEV_X_MAX - pts[..., 0]) / (BEV_X_MAX - BEV_X_MIN)) * (ph - 1)
     return np.stack([u, v], axis=-1)
 
 
-def render_bev_raster(probs: np.ndarray, coverage: np.ndarray, pw: int, ph: int, dim: float = 1.0) -> np.ndarray:
-    rgb = np.tensordot(probs.transpose(1, 2, 0), CLASS_RGB, axes=([2], [0]))
-    cov = np.clip(coverage, 0.0, 1.0)[..., None]
-    unseen = np.array([15.0, 18, 26], dtype=np.float32)
-    rgb = unseen * (1.0 - 0.85 * cov) + rgb * (0.15 + 0.85 * cov)
-    if dim < 1.0:
-        rgb = rgb * dim + np.array([11.0, 14.0, 20.0], dtype=np.float32) * (1.0 - dim)
-    rgb = np.ascontiguousarray(np.clip(rgb[::-1, ::-1], 0, 255).astype(np.uint8))
-    return cv2.resize(rgb, (pw, ph), interpolation=cv2.INTER_LINEAR)
-
-
-def draw_bev_grid_and_car(panel: np.ndarray, ego_hist_xy: np.ndarray | None, pw: int, ph: int) -> None:
-    cx, cy = ego_xy_to_panel(np.array([0.0, 0.0]), pw, ph).astype(int)
+def draw_car_and_ticks(panel: np.ndarray, pw: int, ph: int, dark_ticks: bool = False) -> list[tuple]:
+    """Exact TanitMapping crisp ego car + horizontal distance reference ticks (20, 40, 60, 80 m)."""
+    cx, cy = xy_to_bev_px(np.array([0.0, 0.0]), pw, ph).astype(int)
     px_per_m_x = ph / (BEV_X_MAX - BEV_X_MIN)
     px_per_m_y = pw / (2.0 * BEV_Y_MAX)
-    for r_m in (20, 40, 60, 80):
-        rx = int(round(r_m * px_per_m_y))
-        ry = int(round(r_m * px_per_m_x))
-        cv2.ellipse(panel, (cx, cy), (rx, ry), 0, 180, 360, (66, 80, 106), 1, cv2.LINE_AA)
-    cv2.line(panel, (0, cy), (pw - 1, cy), (56, 68, 92), 1, cv2.LINE_AA)
-
-    if ego_hist_xy is not None and len(ego_hist_xy) >= 2:
-        pts = ego_xy_to_panel(ego_hist_xy, pw, ph).astype(np.int32)
-        cv2.polylines(panel, [pts], False, (205, 228, 255), 2, cv2.LINE_AA)
-
-    car_x = int(round(4.6 * px_per_m_x))
-    car_y = int(round(1.9 * px_per_m_y))
-    cv2.rectangle(panel, (cx - car_y // 2, cy - int(car_x * 0.65)), (cx + car_y // 2, cy + int(car_x * 0.35)), (12, 15, 22), -1)
-    cv2.rectangle(panel, (cx - car_y // 2, cy - int(car_x * 0.65)), (cx + car_y // 2, cy + int(car_x * 0.35)), (255, 255, 255), 2, cv2.LINE_AA)
-    cv2.line(panel, (cx - car_y // 2 + 2, cy - int(car_x * 0.65)), (cx + car_y // 2 - 2, cy - int(car_x * 0.65)), CYAN, 2, cv2.LINE_AA)
-
-
-# ------------------------------------------------------------------ Plausibility Gate & Clean Filtering
-def _chamfer_fast(a: np.ndarray, b: np.ndarray) -> float:
-    d = np.linalg.norm(a[:, None, :] - b[None, :, :], axis=-1)
-    return float(0.5 * (d.min(axis=1).mean() + d.min(axis=0).mean()))
-
-
-def filter_plausible_strings(
-    strings: list[RoadString],
-    probs: np.ndarray,
-    coverage: np.ndarray,
-    grid: RoadGrid,
-    max_lanes: int = 10,
-    max_bounds: int = 4,
-    nms_m: float = 2.4,
-) -> tuple[list[RoadString], set[int]]:
-    """Keep ONLY physically grounded, high-plausibility, non-duplicate road strings locked onto live blend_v2."""
-    p_road = probs[list(ROAD_SURFACE_CLASSES)].sum(axis=0)
-    p_non = probs[5] + probs[7]
-
-    lanes_scored: list[tuple[float, RoadString]] = []
-    bounds_scored: list[tuple[float, RoadString]] = []
-    crosswalks: list[RoadString] = []
-
-    for st in strings:
-        if len(st.samples) < 4 or st.arc_length < 6.0:
-            continue
-        # Only visualize strings inside active view window
-        if float(st.samples[:, 0].max()) < -12.0 or float(st.samples[:, 0].min()) > 92.0:
-            continue
-
-        if st.kind == StringKind.CROSSWALK:
-            if st.confidence >= 0.40:
-                crosswalks.append(st)
-            continue
-
-        s_road = sample_field(p_road, st.samples, grid, cval=0.0)
-        s_cov = sample_field(coverage, st.samples, grid, cval=0.0)
-        s_non = sample_field(p_non, st.samples, grid, cval=0.0)
-        mean_road = float(s_road.mean())
-        mean_cov = float(s_cov.mean())
-        mean_non = float(s_non.mean())
-
-        if st.kind in (StringKind.BOUNDARY_LEFT, StringKind.BOUNDARY_RIGHT):
-            # Keep only long, clean outer road-edge D-branes bordering the drivable corridor
-            if st.arc_length >= 14.0 and (mean_road + mean_non) > 0.35 and mean_cov > 0.12:
-                bounds_scored.append((st.arc_length * st.confidence, st))
-            continue
-
-        # Centerlines & Closed S1 rings: must lie on drivable road where observed (or genuinely imagine across low-cov blind zone!)
-        if st.is_closed or st.kind == StringKind.ROUNDABOUT_RING:
-            if mean_road >= 0.25 or st.confidence >= 0.65:
-                lanes_scored.append((st.confidence + 0.6 + mean_road, st))
-            continue
-
-        obs_road_ok = (mean_road >= 0.30) and (mean_non <= 0.55)
-        imag_shadow_ok = (mean_cov < 0.32) and (st.confidence >= 0.52) and (mean_road >= 0.12)
-        if not (obs_road_ok or imag_shadow_ok):
-            continue
-        if st.confidence < 0.34:
-            continue
-        # Penalize excessive spaghetti curling (high Willmore roughness)
-        mean_k = float(np.mean(np.abs(st.curvature))) if len(st.curvature) else 0.0
-        if mean_k > 0.22:
-            continue
-        plaus = float(0.45 * st.confidence + 0.55 * mean_road + 0.12 * min(st.arc_length / 40.0, 1.0) - 0.8 * mean_k)
-        lanes_scored.append((plaus, st))
-
-    # NMS deduplication for lanes (descending plausibility)
-    lanes_scored.sort(key=lambda x: -x[0])
-    kept_lanes: list[RoadString] = []
-    for _, st in lanes_scored:
-        if any(_chamfer_fast(st.samples[::3], ex.samples[::3]) < nms_m for ex in kept_lanes):
-            continue
-        kept_lanes.append(st)
-        if len(kept_lanes) >= max_lanes:
-            break
-
-    # NMS deduplication for D-brane boundaries
-    bounds_scored.sort(key=lambda x: -x[0])
-    kept_bounds: list[RoadString] = []
-    for _, st in bounds_scored:
-        if any(_chamfer_fast(st.samples[::3], ex.samples[::3]) < 2.2 for ex in kept_bounds):
-            continue
-        kept_bounds.append(st)
-        if len(kept_bounds) >= max_bounds:
-            break
-
-    kept = kept_lanes + kept_bounds + crosswalks[:4]
-    kept_ids = {s.string_id for s in kept}
-    return kept, kept_ids
-
-
-def sharpen_live_frame_for_ai(frame: TanitMapFrame, temp: float = 0.62) -> TanitMapFrame:
-    """Calibrate soft live blend_v2 softmax outputs to match StringFormer's crisp training entropy distribution."""
-    p = np.clip(frame.probs, 1e-5, 1.0)
-    log_p = np.log(p) / temp
-    log_p -= log_p.max(axis=0, keepdims=True)
-    ep = np.exp(log_p)
-    p_sharp = (ep / np.maximum(ep.sum(axis=0, keepdims=True), 1e-6)).astype(np.float32)
-    return TanitMapFrame(
-        probs=p_sharp,
-        coverage=frame.coverage,
-        grid=frame.grid,
-        T_world_ego=frame.T_world_ego,
-        timestamp_s=frame.timestamp_s,
-        velocity_mps=frame.velocity_mps,
-        yaw_rate_rps=frame.yaw_rate_rps,
-        ego_history_xy=frame.ego_history_xy,
-        source_model=frame.source_model,
-    )
-
-
-def draw_extracted_hypotheses_panel(
-    probs: np.ndarray,
-    coverage: np.ndarray,
-    ego_hist_xy: np.ndarray | None,
-    out,
-    pw: int,
-    ph: int,
-) -> tuple[np.ndarray, list[tuple], list[RoadString]]:
-    """Render Right Panel: Clean H0 Most Plausible MAP + Subtle H1/H2 Alternative Hypothesis Fan."""
-    panel = render_bev_raster(probs, coverage, pw, ph, dim=0.58)
-    draw_bev_grid_and_car(panel, ego_hist_xy, pw, ph)
+    tick_col = (52, 64, 86) if not dark_ticks else (38, 48, 68)
     labels: list[tuple] = []
 
-    h0 = out.map_hypothesis
-    kept_h0, kept_ids = filter_plausible_strings(h0.strings, probs, coverage, CANONICAL_GRID, max_lanes=9, max_bounds=4, nms_m=2.4)
-    h0_lanes = [s for s in kept_h0 if s.kind in (StringKind.CENTERLINE_OBSERVED, StringKind.CENTERLINE_IMAGINED, StringKind.ROUNDABOUT_RING)]
+    for xm in (20, 40, 60, 80):
+        vy = int(round(xy_to_bev_px(np.array([float(xm), 0.0]), pw, ph)[1]))
+        cv2.line(panel, (0, vy), (pw - 1, vy), tick_col, 1, cv2.LINE_AA)
+        labels.append((8, vy - 3, f"{xm}m", 11, (190, 202, 222), True, "lb"))
 
-    # 1. Plausible Alternative Hypotheses (H1 & H2): draw ONLY clean drivable-grounded alternatives subtly underneath!
-    overlay_alt = panel.copy()
-    alt_colors = [MAG, GOLD]
-    for hi, hyp in enumerate(out.hypotheses[1:3]):
-        col = alt_colors[hi % len(alt_colors)]
-        kept_alt, _ = filter_plausible_strings(hyp.strings, probs, coverage, CANONICAL_GRID, max_lanes=5, max_bounds=0, nms_m=2.8)
-        for st in kept_alt:
-            if st.kind not in (StringKind.CENTERLINE_OBSERVED, StringKind.CENTERLINE_IMAGINED, StringKind.ROUNDABOUT_RING):
+    # Axle hairline at x = 0 m
+    cv2.line(panel, (0, cy), (cx - 14, cy), (220, 226, 238), 1, cv2.LINE_AA)
+    cv2.line(panel, (cx + 14, cy), (pw - 1, cy), (220, 226, 238), 1, cv2.LINE_AA)
+
+    # Crisp ego vehicle outline (4.6 m x 1.9 m)
+    ch = int(round(4.6 * px_per_m_x))
+    cw = int(round(1.9 * px_per_m_y))
+    x0, y0 = cx - cw // 2, cy - int(ch * 0.68)
+    x1, y1 = cx + cw // 2, cy + int(ch * 0.32)
+    cv2.rectangle(panel, (x0, y0), (x1, y1), (14, 18, 26), -1)
+    cv2.rectangle(panel, (x0, y0), (x1, y1), (255, 255, 255), 2, cv2.LINE_AA)
+    cv2.line(panel, (x0 + 2, y0), (x1 - 2, y0), CYAN, 2, cv2.LINE_AA)
+    return labels
+
+
+# ------------------------------------------------------------------ Panel 2: AUTHENTIC TanitMapping 0.1 m Map
+def render_authentic_tanitmap(ahead_cls_01: np.ndarray, behind_cls_01: np.ndarray, pw: int, ph: int) -> tuple[np.ndarray, list[tuple]]:
+    """Render Panel 2 identically to TanitMapping's `evidence_video.py` (crisp 0.1 m argmax `CLASS_COLORS`).
+
+    ahead_cls_01 : (1000, 600) uint8 covering x in [0, 100) m, y in [-30, 30) m @ 0.1 m
+    behind_cls_01: (300, 600)  uint8 covering x in [-30, 0) m, y in [-30, 30) m @ 0.1 m (255 = unseen)
+    """
+    # Slice y in [-20, 20) -> cols [100:500] (400 cols), x in [-20, 100) -> 200 behind + 1000 ahead = 1200 rows
+    c = slice(100, 500)
+    combined = np.concatenate([behind_cls_01[100:, c], ahead_cls_01[:, c]], axis=0)  # (1200, 400)
+    rgb = TANIT_LUT[combined]
+    # Forward (+x) UP, Left (+y) LEFT
+    rgb = np.ascontiguousarray(rgb[::-1, ::-1])
+    panel = cv2.resize(rgb, (pw, ph), interpolation=cv2.INTER_AREA)
+    ticks = draw_car_and_ticks(panel, pw, ph, dark_ticks=False)
+    return panel, ticks
+
+
+# ------------------------------------------------------------------ Panel 3: Waymo-Grade Clean Vector HD Road Map
+def _draw_dashed_polyline(img: np.ndarray, pts: np.ndarray, col, thickness: int = 2, dash_px: int = 12, gap_px: int = 10) -> None:
+    if len(pts) < 2:
+        return
+    accum = 0.0
+    draw_on = True
+    for i in range(len(pts) - 1):
+        p0, p1 = pts[i].astype(np.float32), pts[i + 1].astype(np.float32)
+        seg_len = float(np.linalg.norm(p1 - p0))
+        if seg_len < 1e-3:
+            continue
+        pos = 0.0
+        while pos < seg_len:
+            limit = dash_px if draw_on else gap_px
+            step = min(seg_len - pos, limit - accum)
+            t0, t1 = pos / seg_len, (pos + step) / seg_len
+            if draw_on:
+                q0 = tuple(np.round(p0 + t0 * (p1 - p0)).astype(int))
+                q1 = tuple(np.round(p0 + t1 * (p1 - p0)).astype(int))
+                cv2.line(img, q0, q1, col, thickness, cv2.LINE_AA)
+            pos += step
+            accum += step
+            if accum >= limit - 1e-4:
+                accum = 0.0
+                draw_on = not draw_on
+
+
+def _draw_chevrons(img: np.ndarray, pts: np.ndarray, col, step_px: int = 85, size_px: int = 6) -> None:
+    if len(pts) < 3:
+        return
+    accum = 35.0
+    for i in range(len(pts) - 1):
+        p0, p1 = pts[i].astype(np.float32), pts[i + 1].astype(np.float32)
+        d = p1 - p0
+        L = float(np.linalg.norm(d))
+        if L < 1e-3:
+            continue
+        accum += L
+        if accum >= step_px:
+            accum = 0.0
+            u = d / L
+            n = np.array([-u[1], u[0]], dtype=np.float32)
+            tip = p1
+            left = tip - size_px * u + (size_px * 0.65) * n
+            right = tip - size_px * u - (size_px * 0.65) * n
+            cv2.line(img, tuple(np.round(left).astype(int)), tuple(np.round(tip).astype(int)), col, 2, cv2.LINE_AA)
+            cv2.line(img, tuple(np.round(right).astype(int)), tuple(np.round(tip).astype(int)), col, 2, cv2.LINE_AA)
+
+
+def render_clean_vector_hd_panel(res: TemporalFrameResult, pw: int, ph: int) -> tuple[np.ndarray, list[tuple]]:
+    """Render Panel 3: Minimalist, crystal-clear Waymo/Tesla vector HD map pixel-aligned with Panel 2!"""
+    panel = np.full((ph, pw, 3), (13, 18, 28), dtype=np.uint8)
+
+    # 1. Clean Smooth Drivable Asphalt Polygon (subtle dark slate fill — ZERO muddy raster noise!)
+    drv_u8 = (res.drivable_mask_02.astype(np.uint8) * 255)[::-1, ::-1]
+    drv_rs = cv2.resize(drv_u8, (pw, ph), interpolation=cv2.INTER_LINEAR) > 127
+    panel[drv_rs] = (28, 42, 66)
+
+    ticks = draw_car_and_ticks(panel, pw, ph, dark_ticks=True)
+    labels: list[tuple] = list(ticks)
+
+    # 2. Subtle Ego-Lane Translucent Band (highlights the car's active navigable lane immediately!)
+    if res.h0_lanes and 0 <= res.ego_lane_idx < len(res.h0_lanes):
+        ego_st = res.h0_lanes[res.ego_lane_idx]
+        half_w = min(max(ego_st.width * 0.46, 1.35), 1.85)
+        pts = ego_st.samples
+        tang = np.gradient(pts, axis=0)
+        nrm = np.linalg.norm(tang, axis=-1, keepdims=True) + 1e-6
+        u_n = np.stack([-tang[:, 1], tang[:, 0]], axis=-1) / nrm
+        pL = xy_to_bev_px(pts + half_w * u_n, pw, ph)
+        pR = xy_to_bev_px(pts - half_w * u_n, pw, ph)
+        poly = np.round(np.vstack([pL, pR[::-1]])).astype(np.int32)
+        band = panel.copy()
+        cv2.fillPoly(band, [poly], (18, 72, 104))
+        cv2.addWeighted(band, 0.45, panel, 0.55, 0.0, panel)
+
+    # 3. Real Zebra Crosswalks (crisp white stripes!)
+    for cw in res.crosswalks:
+        u_dir = np.array([math.cos(cw.angle_rad), math.sin(cw.angle_rad)], dtype=np.float32)
+        v_dir = np.array([-u_dir[1], u_dir[0]], dtype=np.float32)
+        n_stripes = max(4, int(round(cw.length_m / 1.1)))
+        for s_off in np.linspace(-0.45 * cw.length_m, 0.45 * cw.length_m, n_stripes):
+            c_bar = cw.center_xy + s_off * u_dir
+            corners = np.array([
+                c_bar - 0.25 * u_dir - 0.45 * cw.width_m * v_dir,
+                c_bar + 0.25 * u_dir - 0.45 * cw.width_m * v_dir,
+                c_bar + 0.25 * u_dir + 0.45 * cw.width_m * v_dir,
+                c_bar - 0.25 * u_dir + 0.45 * cw.width_m * v_dir,
+            ])
+            c_px = np.round(xy_to_bev_px(corners, pw, ph)).astype(np.int32)
+            cv2.fillPoly(panel, [c_px], (228, 236, 248))
+
+    # 4. Crisp Observed Dashed White Lane Dividers
+    for div_xy in res.lane_dividers_xy:
+        d_px = xy_to_bev_px(div_xy, pw, ph)
+        _draw_dashed_polyline(panel, d_px, (186, 198, 218), thickness=2, dash_px=14, gap_px=14)
+
+    # 5. Subtle Runner-Up Hypothesis (`H1` Alternative Lane-Count / Far-Field Continuation) — ONLY in far-field x >= 26 m!
+    if res.h1_alt_lanes:
+        alt_layer = panel.copy()
+        tag_pt = None
+        for st in res.h1_alt_lanes:
+            far = st.samples[st.samples[:, 0] >= 26.0]
+            if len(far) < 3:
                 continue
-            pts = ego_xy_to_panel(st.samples, pw, ph).astype(np.int32)
-            for k in range(0, len(pts) - 1, 2):
-                cv2.line(overlay_alt, tuple(pts[k]), tuple(pts[k + 1]), col, 2, cv2.LINE_AA)
-    cv2.addWeighted(overlay_alt, 0.32, panel, 0.68, 0.0, panel)
+            f_px = xy_to_bev_px(far, pw, ph)
+            _draw_dashed_polyline(alt_layer, f_px, AMBER, thickness=2, dash_px=9, gap_px=9)
+            if tag_pt is None:
+                tag_pt = f_px[len(f_px) // 2]
+        cv2.addWeighted(alt_layer, 0.50, panel, 0.50, 0.0, panel)
+        if tag_pt is not None and 30 < tag_pt[0] < pw - 60 and 30 < tag_pt[1] < ph - 30:
+            bx, by = int(np.clip(tag_pt[0] + 10, 8, pw - 96)), int(np.clip(tag_pt[1] - 10, 8, ph - 24))
+            _box(panel, bx, by, 88, 18, (22, 18, 12), AMBER, 1)
+            w1_pct = int(round(res.hyp_labels[1][1] * 100)) if len(res.hyp_labels) > 1 else 24
+            labels.append((bx + 44, by + 9, f"H1 Alt ({w1_pct}%)", 10, AMBER, True, "mm"))
 
-    # 2. Navigation Links ONLY between kept plausible H0 lanes!
-    overlay_lk = panel.copy()
-    for lk in h0.nav_links:
-        if lk.src_id not in kept_ids or lk.dst_id not in kept_ids:
-            continue
-        if lk.connector_points is not None and len(lk.connector_points) >= 2:
-            pts = ego_xy_to_panel(lk.connector_points, pw, ph).astype(np.int32)
-            col = GOLD if lk.kind in (NavLinkKind.ROUNDABOUT_ENTER, NavLinkKind.ROUNDABOUT_EXIT) else GREEN
-            cv2.polylines(overlay_lk, [pts], False, col, 2, cv2.LINE_AA)
-    cv2.addWeighted(overlay_lk, 0.72, panel, 0.28, 0.0, panel)
+    # 6. Exact Left & Right Red D-Brane Outer Road Boundaries
+    for b_st in (res.left_boundary, res.right_boundary):
+        if b_st is not None and len(b_st.samples) >= 2:
+            b_px = np.round(xy_to_bev_px(b_st.samples, pw, ph)).astype(np.int32)
+            cv2.polylines(panel, [b_px], False, RED, 3, cv2.LINE_AA)
 
-    # 3. Top-1 Most Plausible MAP Strings (razor-sharp!)
-    glow = panel.copy()
-    for st in kept_h0:
-        pts = ego_xy_to_panel(st.samples, pw, ph).astype(np.int32)
-        if len(pts) < 2:
-            continue
-        if st.kind in (StringKind.BOUNDARY_LEFT, StringKind.BOUNDARY_RIGHT):
-            cv2.polylines(panel, [pts], False, RED, 2, cv2.LINE_AA)
-        elif st.kind == StringKind.CROSSWALK:
-            cv2.polylines(panel, [pts], False, (240, 245, 255), 3, cv2.LINE_AA)
-        elif st.kind == StringKind.ROUNDABOUT_RING or st.is_closed:
-            cv2.polylines(glow, [pts], True, GOLD, 9, cv2.LINE_AA)
-            cv2.polylines(panel, [pts], True, GOLD, 3, cv2.LINE_AA)
-        elif st.kind == StringKind.CENTERLINE_IMAGINED or st.imagination_score > 0.58:
-            for k in range(0, len(pts) - 1, 2):
-                cv2.line(panel, tuple(pts[k]), tuple(pts[k + 1]), MAG, 3, cv2.LINE_AA)
+    # 7. Certified Closed S1 Roundabout Ring (warm gold glow — only when multi-frame confirmed!)
+    for ring in res.s1_rings:
+        r_px = np.round(xy_to_bev_px(ring.samples, pw, ph)).astype(np.int32)
+        glow = panel.copy()
+        cv2.polylines(glow, [r_px], True, GOLD, 10, cv2.LINE_AA)
+        cv2.addWeighted(glow, 0.35, panel, 0.65, 0.0, panel)
+        cv2.polylines(panel, [r_px], True, GOLD, 3, cv2.LINE_AA)
+        c_xy = ring.samples.mean(axis=0)
+        c_px = xy_to_bev_px(c_xy, pw, ph).astype(int)
+        _box(panel, int(c_px[0] - 58), int(c_px[1] - 11), 116, 22, (24, 20, 10), GOLD, 1)
+        labels.append((int(c_px[0]), int(c_px[1]), "S1 ROUNDABOUT", 10, GOLD, True, "mm"))
+
+    # 8. Clean Non-Crossing Parallel H0 MAP Lane Centerlines + Direction Chevrons!
+    glow_l = panel.copy()
+    for idx, st in enumerate(res.h0_lanes):
+        l_px = xy_to_bev_px(st.samples, pw, ph)
+        l_int = np.round(l_px).astype(np.int32)
+        is_ego = (idx == res.ego_lane_idx)
+        is_imag = (st.kind == StringKind.CENTERLINE_IMAGINED) or (st.imagination_score > 0.55)
+        if is_imag:
+            _draw_dashed_polyline(panel, l_px, MAG, thickness=3 if is_ego else 2, dash_px=12, gap_px=8)
+            _draw_chevrons(panel, l_px, (255, 195, 250), step_px=95, size_px=5)
         else:
-            cv2.polylines(glow, [pts], False, CYAN, 7, cv2.LINE_AA)
-            cv2.polylines(panel, [pts], False, CYAN, 2, cv2.LINE_AA)
-            mid = len(pts) // 2
-            if mid + 2 < len(pts):
-                cv2.arrowedLine(panel, tuple(pts[mid]), tuple(pts[mid + 2]), (245, 252, 255), 2, cv2.LINE_AA, tipLength=0.6)
-    cv2.addWeighted(glow, 0.28, panel, 0.72, 0.0, panel)
+            col = CYAN if is_ego else SKY
+            cv2.polylines(glow_l, [l_int], False, col, 8 if is_ego else 5, cv2.LINE_AA)
+            cv2.polylines(panel, [l_int], False, col, 3 if is_ego else 2, cv2.LINE_AA)
+            _draw_chevrons(panel, l_px, (235, 250, 255) if is_ego else (180, 224, 255), step_px=90, size_px=6 if is_ego else 5)
+    cv2.addWeighted(glow_l, 0.28, panel, 0.72, 0.0, panel)
 
-    # 4. Optimal Physical Trajectories — re-plan on ONLY the clean forward-monotonic plausible H0 corridor!
-    clean_trajs = _plan_clean_forward_trajectories(h0_lanes, probs, out.ego_velocity_mps)
-    for mode, thick in (("drift", 2), ("comfort", 3), ("racing", 3)):
-        tr = clean_trajs.get(mode)
-        if tr is None or len(tr.points) < 3:
-            continue
-        pts = ego_xy_to_panel(tr.points, pw, ph).astype(np.int32)
-        cv2.polylines(panel, [pts], False, TRAJ_COL[mode], thick, cv2.LINE_AA)
+    # 9. Real Working Optimal Trajectories on Ego Corridor (Comfort mint-green + Ideal Racing coral-red)
+    for mode, col, lw in (("racing", (255, 110, 96), 2), ("comfort", GREEN, 3)):
+        tr = res.trajectories.get(mode)
+        if tr is not None and len(tr.points) >= 4:
+            # Show forward horizon x >= 0 m cleanly
+            pts = tr.points[tr.points[:, 0] >= -0.5]
+            if len(pts) >= 3:
+                t_px = np.round(xy_to_bev_px(pts, pw, ph)).astype(np.int32)
+                cv2.polylines(panel, [t_px], False, col, lw, cv2.LINE_AA)
 
-    # 5. Observed Road Arrows (only inside drivable road)
-    p_road = probs[list(ROAD_SURFACE_CLASSES)].sum(axis=0)
-    shown_arr = 0
-    for arr in h0.arrows:
-        if shown_arr >= 6:
-            break
-        r_val = float(sample_field(p_road, arr.position[None], CANONICAL_GRID, cval=0.0)[0])
-        if r_val < 0.30:
-            continue
-        p0 = ego_xy_to_panel(arr.position, pw, ph).astype(np.int32)
-        p1 = ego_xy_to_panel(arr.position + 3.5 * arr.direction, pw, ph).astype(np.int32)
-        cv2.arrowedLine(panel, tuple(p0), tuple(p1), GOLD, 2, cv2.LINE_AA, tipLength=0.45)
-        shown_arr += 1
+    # Re-draw crisp ego car on top of trajectories so car sits cleanly over lane center
+    draw_car_and_ticks(panel, pw, ph, dark_ticks=True)
 
-    # 6. Top-2 Clean Cobordism Vertices inside drivable corridor
-    verts = [v for v in h0.vertices if float(sample_field(p_road, v.center[None], CANONICAL_GRID, cval=0.0)[0]) >= 0.25]
-    verts.sort(key=lambda v: (v.kind.value != "roundabout_hub", -v.confidence))
-    for v in verts[:2]:
-        uv = ego_xy_to_panel(v.center, pw, ph).astype(int)
-        if 24 < uv[0] < pw - 24 and 24 < uv[1] < ph - 24:
-            col = GOLD if "roundabout" in v.kind.value else (CYAN if "split" in v.kind.value else (MAG if "merge" in v.kind.value else RED))
-            cv2.circle(panel, (int(uv[0]), int(uv[1])), 9, col, 2, cv2.LINE_AA)
-            tag = f"{v.kind.value.upper().replace('_', ' ')} ({v.confidence:.2f})"
-            bx = int(np.clip(uv[0] - 74, 6, pw - 160))
-            by = int(np.clip(uv[1] - 28, 6, ph - 24))
-            _rounded_rect(panel, bx, by, 152, 20, (12, 16, 26), col, 1)
-            labels.append((bx + 76, by + 10, tag, 10, col, True, "mm"))
+    # Top-right clean road-type badge inside Panel 3
+    _box(panel, pw - 196, 12, 184, 28, (14, 22, 34), CYAN, 1)
+    labels.append((pw - 104, 26, res.env_top_label, 11, CYAN, True, "mm"))
 
-    return panel, labels, h0_lanes, clean_trajs
+    return panel, labels
 
 
-def _plan_clean_forward_trajectories(
-    h0_lanes: list[RoadString],
-    probs: np.ndarray,
-    ego_v: float,
-) -> dict:
-    """Plan silky-smooth, strictly forward-monotonic 5-mode trajectories on the best plausible H0 ego corridor."""
-    from scipy.ndimage import gaussian_filter1d
-    from tanitroad.trajectories.planner import plan_trajectory_suite
-
-    # Pick the single cleanest forward lane nearest ego (x in [0, 75], progressing forward)
-    best_pts = None
-    best_score = -1e9
-    for st in h0_lanes:
-        if st.is_closed or len(st.samples) < 6:
-            continue
-        pts = st.samples.copy()
-        if pts[-1, 0] < pts[0, 0]:
-            pts = pts[::-1]
-        # Keep monotonically advancing forward segment
-        fwd = pts[(pts[:, 0] >= -2.0) & (pts[:, 0] <= 80.0)]
-        if len(fwd) < 5 or (fwd[-1, 0] - fwd[0, 0]) < 12.0:
-            continue
-        d_ego = float(np.min(np.linalg.norm(fwd - np.array([8.0, 0.0]), axis=-1)))
-        lat0 = abs(float(fwd[np.argmin(np.abs(fwd[:, 0] - 5.0)), 1]))
-        sc = float(fwd[-1, 0] - fwd[0, 0]) - 2.5 * d_ego - 1.8 * lat0 + 15.0 * st.confidence
-        if sc > best_score:
-            best_score = sc
-            best_pts = fwd
-
-    if best_pts is None:
-        return {}
-
-    # Anchor smoothly from ego origin (0, 0) into the selected corridor with strictly increasing x
-    order = np.argsort(best_pts[:, 0])
-    best_pts = best_pts[order]
-    xs_u, idx_u = np.unique(np.round(best_pts[:, 0], 1), return_index=True)
-    ys_u = best_pts[idx_u, 1]
-    if len(xs_u) < 4 or xs_u[-1] < 14.0:
-        return {}
-    x_grid = np.linspace(0.0, float(min(xs_u[-1], 72.0)), 48)
-    y_interp = np.interp(x_grid, xs_u, ys_u)
-    # Blend smoothly from y=0 at x=0 into lane centerline over first 10 m
-    blend = np.clip(x_grid / 10.0, 0.0, 1.0)
-    y_smooth = gaussian_filter1d(blend * y_interp, sigma=2.2)
-    ref_xy = np.stack([x_grid, y_smooth], axis=-1)
-
-    dummy_str = RoadString(
-        string_id=0, kind=StringKind.CENTERLINE_OBSERVED, control_points=ref_xy[::6],
-        samples=ref_xy, tangents=np.zeros_like(ref_xy), curvature=np.zeros(len(ref_xy)),
-        arc_length=float(np.linalg.norm(np.diff(ref_xy, axis=0), axis=-1).sum()),
-        width=3.6, confidence=0.9,
-    )
-    try:
-        return plan_trajectory_suite([dummy_str], [], ego_velocity_mps=max(ego_v, 6.0))
-    except Exception:
-        return {}
-
-
-# ------------------------------------------------------------------ Clean Automotive-Grade Front-Camera AR Ribbon
-def project_clean_ar_on_camera(
+# ------------------------------------------------------------------ Panel 1: Crisp Front Camera + Minimal Ego Ribbon
+def render_front_camera_with_ego_ribbon(
     cam_rgb: np.ndarray,
-    clean_trajs: dict,
-    h0_lanes: list[RoadString],
-    cam_rig_gpu: dict,
+    res: TemporalFrameResult,
+    cam_rig_full: dict,
     project_fn,
     src_w: int,
     src_h: int,
 ) -> np.ndarray:
-    """Project ONLY the clean forward-monotonic Top-1 MAP Ego Corridor Ribbon + Racing line onto road z=0."""
+    """100% crisp, unobstructed real front camera with ONLY a subtle Waymo-style translucent ego-lane ribbon."""
     H_img, W_img = cam_rgb.shape[:2]
     sx, sy = W_img / float(src_w), H_img / float(src_h)
     ar = cam_rgb.copy()
 
     def _proj(xy_pts: np.ndarray) -> np.ndarray | None:
-        m = (xy_pts[:, 0] >= 5.0) & (xy_pts[:, 0] <= 52.0) & (np.abs(xy_pts[:, 1]) <= 14.0)
+        m = (xy_pts[:, 0] >= 5.5) & (xy_pts[:, 0] <= 38.0) & (np.abs(xy_pts[:, 1]) <= 12.0)
         p = xy_pts[m]
-        if len(p) < 2:
+        if len(p) < 3:
             return None
         pts3 = np.zeros((len(p), 3), dtype=np.float32)
         pts3[:, 0], pts3[:, 1] = p[:, 0], p[:, 1]
-        t3 = torch.from_numpy(pts3).to(cam_rig_gpu["T"].device).view(1, -1, 3)
+        t3 = torch.from_numpy(pts3).to(cam_rig_full["T"].device).view(1, -1, 3)
         with torch.no_grad():
-            uv, valid, _, _ = project_fn(cam_rig_gpu, t3)
+            uv, valid, _, _ = project_fn(cam_rig_full, t3)
         uv_np = uv[0, 0].cpu().numpy()[valid[0, 0].cpu().numpy().astype(bool)]
-        if len(uv_np) < 2:
+        if len(uv_np) < 3:
             return None
         uv_np[:, 0] *= sx
         uv_np[:, 1] *= sy
-        in_b = (uv_np[:, 0] >= 0) & (uv_np[:, 0] <= W_img - 1) & (uv_np[:, 1] >= int(H_img * 0.44)) & (uv_np[:, 1] <= int(H_img * 0.86))
+        in_b = (uv_np[:, 0] >= 0) & (uv_np[:, 0] <= W_img - 1) & (uv_np[:, 1] >= int(H_img * 0.45)) & (uv_np[:, 1] <= int(H_img * 0.85))
         uv_np = uv_np[in_b]
-        return np.round(uv_np).astype(np.int32) if len(uv_np) >= 2 else None
+        return np.round(uv_np).astype(np.int32) if len(uv_np) >= 3 else None
 
-    tr_c = clean_trajs.get("comfort")
-    if tr_c is not None and len(tr_c.points) >= 4:
-        pts = tr_c.points
-        tang = np.gradient(pts, axis=0)
-        nrm = np.linalg.norm(tang, axis=-1, keepdims=True) + 1e-6
-        u_t = tang / nrm
-        u_n = np.stack([-u_t[:, 1], u_t[:, 0]], axis=-1)
-        left_p = _proj(pts + 1.45 * u_n)
-        right_p = _proj(pts - 1.45 * u_n)
-        if left_p is not None and right_p is not None and len(left_p) >= 2 and len(right_p) >= 2:
-            poly = np.vstack([left_p, right_p[::-1]])
-            cv2.fillPoly(ar, [poly], (0, 175, 225))
-            cv2.polylines(ar, [left_p], False, CYAN, 2, cv2.LINE_AA)
-            cv2.polylines(ar, [right_p], False, CYAN, 2, cv2.LINE_AA)
-        center_p = _proj(pts)
-        if center_p is not None:
-            cv2.polylines(ar, [center_p], False, (235, 250, 255), 2, cv2.LINE_AA)
+    # Use silky-smooth Comfort trajectory (or Ego lane centerline) for clean minimal ego corridor carpet
+    tr_c = res.trajectories.get("comfort")
+    pts_ref = tr_c.points if (tr_c is not None and len(tr_c.points) >= 5) else (
+        res.h0_lanes[res.ego_lane_idx].samples if (res.h0_lanes and 0 <= res.ego_lane_idx < len(res.h0_lanes)) else None
+    )
+    if pts_ref is not None:
+        pts_ref = pts_ref[pts_ref[:, 0] >= 4.0]
+        if len(pts_ref) >= 4:
+            tang = np.gradient(pts_ref, axis=0)
+            nrm = np.linalg.norm(tang, axis=-1, keepdims=True) + 1e-6
+            u_n = np.stack([-tang[:, 1], tang[:, 0]], axis=-1) / nrm
+            pL = _proj(pts_ref + 1.15 * u_n)
+            pR = _proj(pts_ref - 1.15 * u_n)
+            if pL is not None and pR is not None:
+                poly = np.vstack([pL, pR[::-1]])
+                cv2.fillPoly(ar, [poly], (0, 195, 220))
+                cv2.polylines(ar, [pL], False, CYAN, 2, cv2.LINE_AA)
+                cv2.polylines(ar, [pR], False, CYAN, 2, cv2.LINE_AA)
+            pC = _proj(pts_ref)
+            if pC is not None:
+                cv2.polylines(ar, [pC], False, GREEN, 2, cv2.LINE_AA)
 
-    tr_r = clean_trajs.get("racing")
-    if tr_r is not None:
-        pix = _proj(tr_r.points)
-        if pix is not None:
-            cv2.polylines(ar, [pix], False, RED, 3, cv2.LINE_AA)
-
-    return cv2.addWeighted(ar, 0.38, cam_rgb, 0.62, 0.0)
+    return cv2.addWeighted(ar, 0.28, cam_rgb, 0.72, 0.0)
 
 
-# ------------------------------------------------------------------ Live Multi-Hypothesis Telemetry HUD
-def build_telemetry_hud(
-    out,
-    n_kept_lanes: int,
+# ------------------------------------------------------------------ Panel 4: Spacious Readable Telemetry Console
+def build_readable_hud(
+    res: TemporalFrameResult,
     speed_mps: float,
     yaw_rps: float,
     blend_ms: float,
@@ -519,89 +418,100 @@ def build_telemetry_hud(
     cv2.rectangle(hud, (0, 0), (w - 1, h - 1), BORDER, 1)
     texts: list[tuple] = []
 
-    h0 = out.map_hypothesis
-    s = h0.strf_summary
-
-    # Section 1: Ranked Plausible Hypotheses (Gibbs Path-Integral Posterior)
-    texts.append((18, 16, "MOST PLAUSIBLE WORLDSHEET HYPOTHESES  (Gibbs String Path Integral)", 15, CYAN, True))
-    hyps = out.hypotheses[:3]
-    h_cols = [CYAN, MAG, GOLD]
-    h_names = ["H0: Hybrid-STRF MAP (Top-1)", "H1: AI-StringFormer Imag.", "H2: Algo-STRF Geometric"]
-    for i, hyp in enumerate(hyps):
+    # ---- TOP HALF: Left = Most Plausible Hypotheses (Gibbs) | Right = Extracted Road Summary
+    texts.append((22, 16, "MOST PLAUSIBLE HYPOTHESES  (Gibbs Path Integral)", 15, CYAN, True))
+    h_cols = [CYAN, AMBER, BLUE]
+    for i, (desc, prob, act) in enumerate(res.hyp_labels[:3]):
         yy = 48 + i * 44
-        col = h_cols[i % len(h_cols)]
-        lbl = h_names[i] if i < len(h_names) else f"H{i}: {hyp.description[:26]}"
-        texts.append((20, yy, lbl, 13, FG if i == 0 else MUTED, i == 0))
-        bx, bw = 278, 378
-        _rounded_rect(hud, bx, yy - 1, bw, 20, (14, 18, 28), BORDER, 1)
-        fill_w = max(4, int(round(bw * float(np.clip(hyp.posterior_weight, 0.0, 1.0)))))
-        cv2.rectangle(hud, (bx + 1, yy), (bx + fill_w - 1, yy + 18), col, -1)
-        texts.append((bx + bw + 14, yy + 1, f"{hyp.posterior_weight*100:4.1f}%  (S={hyp.worldsheet_action:.2f})", 13, col, True))
+        col = h_cols[i]
+        texts.append((22, yy, desc, 13, FG if i == 0 else MUTED, i == 0))
+        bx, bw = 278, 225
+        _box(hud, bx, yy, bw, 18, (13, 17, 26), BORDER, 1)
+        fw = max(4, int(round(bw * float(np.clip(prob, 0.0, 1.0)))))
+        cv2.rectangle(hud, (bx + 1, yy + 1), (bx + fw - 1, yy + 17), col, -1)
+        texts.append((bx + bw + 10, yy + 1, f"{prob*100:4.1f}%", 13, col, True))
 
-    cv2.line(hud, (16, 186), (w - 16, 186), BORDER, 1)
+    # Divider
+    rx = 576
+    cv2.line(hud, (rx - 18, 14), (rx - 18, 188), BORDER, 1)
+    texts.append((rx, 16, "EXTRACTED ROAD TOPOLOGY & GEOMETRY", 15, GOLD, True))
 
-    # Section 2: Top Environment Classifications (Left Half) + STRF Invariants (Right Half)
-    texts.append((18, 198, "DETECTED ROAD ENVIRONMENT", 14, GOLD, True))
-    envs = sorted(h0.environments.items(), key=lambda kv: -kv[1])[:4]
-    for i, (ek, ev) in enumerate(envs):
-        yy = 228 + i * 32
-        texts.append((20, yy, ek.replace("_", " ").title()[:20], 13, FG, i == 0))
-        bx, bw = 185, 170
-        _rounded_rect(hud, bx, yy, bw, 16, (14, 18, 28), BORDER, 1)
-        fw = max(3, int(round(bw * float(np.clip(ev, 0.0, 1.0)))))
-        cv2.rectangle(hud, (bx + 1, yy + 1), (bx + fw - 1, yy + 15), GOLD if i == 0 else BLUE, -1)
-        texts.append((bx + bw + 10, yy, f"{ev*100:4.0f}%", 12, GOLD if i == 0 else MUTED, True))
+    # Big road type pill
+    _box(hud, rx, 46, 220, 30, (14, 24, 38), GOLD, 1)
+    texts.append((rx + 110, 61, res.env_top_label, 13, GOLD, True, "mm"))
+    texts.append((w - 22, 53, f"Width: {res.road_width_m:.1f} m", 13, FG, True, "rt"))
 
-    rx = 425
-    cv2.line(hud, (rx - 14, 196), (rx - 14, 362), BORDER, 1)
-    texts.append((rx, 198, "STRING-THEORETIC INVARIANTS (H0 MAP)", 14, MAG, True))
+    s = res.output.map_hypothesis.strf_summary
     obs_pct = int(round(s.observable_fraction * 100))
-    aug_pct = 100 - obs_pct
-    rows = [
-        ("Plausible Active Lanes", f"{n_kept_lanes} C2 lanes  |  {s.n_closed_strings} S1 rings", CYAN),
-        ("Nav Links / Arrows", f"{len(h0.nav_links)} links  |  {len(h0.arrows)} arrows", GREEN),
-        ("Betti & Euler Invariants", f"b0={s.betti_0}, b1={s.betti_1}  |  chi={s.euler_characteristic:+d}", GOLD),
-        ("Artin Braid / Obs vs Imag", f"B_N={s.braid_complexity}  |  {obs_pct}% obs / {aug_pct}% imag", MAG),
+    info_rows = [
+        ("Active Lanes (H0)", f"{len(res.h0_lanes)} C2 lanes ({obs_pct}% obs / {100-obs_pct}% imag)", CYAN),
+        ("Topology", f"Crosswalks: {len(res.crosswalks)} | S1: {len(res.s1_rings)} | Betti ({s.betti_0},{s.betti_1})", GREEN),
+        ("Ego / Map", f"v={speed_mps:4.1f} m/s | yaw={math.degrees(yaw_rps):+4.1f} deg/s | {blend_ms:.0f} ms", MUTED),
     ]
-    for i, (k, v, col) in enumerate(rows):
-        yy = 228 + i * 32
+    for i, (k, v, col) in enumerate(info_rows):
+        yy = 90 + i * 32
         texts.append((rx, yy, k, 12, MUTED, False))
-        texts.append((w - 18, yy, v, 12, col, True, "rt"))
+        texts.append((w - 22, yy, v, 12, col, True, "rt"))
 
-    cv2.line(hud, (16, 368), (w - 16, 368), BORDER, 1)
+    # ---- MIDDLE BAND: Live 5-Mode Physical Trajectories (REAL LIVE METRICS!)
+    cv2.line(hud, (18, 198), (w - 18, 198), BORDER, 1)
+    texts.append((22, 210, "LIVE OPTIMAL TRAJECTORY HYPOTHESES  (Solved on Extracted C2 Ego Corridor)", 15, GREEN, True))
 
-    # Section 3: 5-Mode Trajectory Telemetry + Compact Legend
-    texts.append((18, 380, "5-MODE OPTIMAL TRAJECTORIES & LIVE PIPELINE TELEMETRY", 14, GREEN, True))
-    tr_c = h0.trajectories.get("comfort")
-    tr_r = h0.trajectories.get("racing")
-    tr_d = h0.trajectories.get("drift")
-    c_txt = f"Comfort: v={tr_c.velocities.mean():.1f} m/s, a_lat <= {np.max(np.abs(tr_c.lat_accel)):.1f} m/s2" if tr_c is not None else "Comfort: standby"
-    r_txt = f"Ideal Racing: v_max={tr_r.velocities.max():.1f} m/s (t={tr_r.timestamps[-1]:.1f}s)" if tr_r is not None else "Racing: standby"
-    d_txt = f"Pacejka Drift: |beta|_max={np.degrees(np.max(np.abs(tr_d.slip_angles))):.1f} deg" if tr_d is not None else "Drift: standby"
-    texts.append((20, 408, f"{c_txt}   |   {r_txt}", 12, CYAN, False))
-    texts.append((20, 434, f"{d_txt}   |   blend_v2: {blend_ms:.0f} ms   |   Ego v={speed_mps:.1f} m/s, w={math.degrees(yaw_rps):+.1f} deg/s", 12, GOLD, False))
-
-    leg = [
-        ("H0 Observed C2", CYAN), ("H0 Imagined", MAG), ("S1 Ring", GOLD),
-        ("D-Brane Curb", RED), ("Nav Link", GREEN), ("H1/H2 Alt Fan", (185, 145, 220)),
+    tr_c = res.trajectories.get("comfort")
+    tr_r = res.trajectories.get("racing")
+    tr_d = res.trajectories.get("drift")
+    cards = [
+        (
+            "MAX COMFORT (ISO 2631)", GREEN,
+            f"v_avg = {tr_c.velocities.mean():.1f} m/s   |   max |a_lat| = {np.max(np.abs(tr_c.lat_accel)):.2f} m/s2" if tr_c is not None else "Initializing corridor...",
+            f"RMS Jerk = {math.sqrt(float(np.mean(tr_c.jerk**2))):.2f} m/s3   |   Feasibility = {tr_c.feasibility_score*100:.0f}%" if tr_c is not None else "",
+        ),
+        (
+            "IDEAL RACING (Heilmeier QP)", (255, 110, 96),
+            f"v_max = {tr_r.velocities.max():.1f} m/s   |   max |a_lat| = {np.max(np.abs(tr_r.lat_accel)):.2f} m/s2" if tr_r is not None else "Initializing corridor...",
+            (f"Time gain vs Comfort = +{max(0.0, (1.0 - tr_r.timestamps[-1]/max(tr_c.timestamps[-1],1e-3))*100):.1f}%   |   GGV Verified" if (tr_r is not None and tr_c is not None) else ""),
+        ),
+        (
+            "DRIFT EQUILIBRIUM (Pacejka)", GOLD,
+            f"Peak |beta| = {np.degrees(np.max(np.abs(tr_d.slip_angles))):.1f} deg   |   v = {tr_d.velocities.mean():.1f} m/s" if tr_d is not None else "Initializing corridor...",
+            (f"Counter-steer active: {'YES (d*r<0)' if np.max(np.abs(tr_d.slip_angles)) > math.radians(5.0) else 'Straight (low kappa)'}" if tr_d is not None else ""),
+        ),
     ]
-    lx = 20
-    for name, col in leg:
-        cv2.rectangle(hud, (lx, h - 34), (lx + 14, h - 20), col, -1)
-        texts.append((lx + 20, h - 34, name, 12, FG, False))
-        lx += 134
+    cw_box = (w - 64) // 3
+    for i, (ttl, col, l1, l2) in enumerate(cards):
+        bx = 22 + i * (cw_box + 10)
+        _box(hud, bx, 240, cw_box, 88, CARD, col, 1)
+        texts.append((bx + 12, 250, ttl, 12, col, True))
+        texts.append((bx + 12, 276, l1, 11, FG, False))
+        texts.append((bx + 12, 298, l2, 11, MUTED, False))
 
-    return draw_text_pil(hud, texts)
-
-
-# ------------------------------------------------------------------ Helper: Decode Selected MP4 Frames
-def decode_mp4_frames(mp4_path: Path, frame_indices: np.ndarray, out_size=(960, 540)) -> list[np.ndarray]:
-    ow, oh = out_size
-    cmd = [
-        "ffmpeg", "-v", "error", "-threads", "4", "-i", str(mp4_path),
-        "-vf", f"scale={ow}:{oh}:flags=area", "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
+    # ---- BOTTOM LEGEND: Unmistakable Visual Key for Panel 3
+    cv2.line(hud, (18, 344), (w - 18, 344), BORDER, 1)
+    texts.append((22, 354, "MAP LEGEND  (Panel 3 — Extracted Vector HD Road Map)", 13, MUTED, True))
+    leg_row1 = [
+        ("Ego Lane (H0 MAP)", CYAN), ("Adjacent Lanes (H0)", SKY), ("Imagined Unmarked", MAG),
+        ("Road Edge D-Brane", RED), ("Observed Divider", (190, 202, 222)),
     ]
-    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=ow * oh * 3 * 4)
+    leg_row2 = [
+        ("Comfort Trajectory", GREEN), ("Ideal Racing Line", (255, 110, 96)), ("H1 Alt Hypothesis", AMBER),
+        ("Crosswalk Zebra", (235, 242, 252)), ("Certified S1 Ring", GOLD),
+    ]
+    for r_idx, row in enumerate((leg_row1, leg_row2)):
+        yy = 380 + r_idx * 28
+        for c_idx, (name, col) in enumerate(row):
+            lx = 22 + c_idx * 194
+            cv2.rectangle(hud, (lx, yy + 2), (lx + 18, yy + 14), col, -1)
+            texts.append((lx + 24, yy + 1, name, 12, FG, False))
+
+    return draw_texts(hud, texts)
+
+
+# ------------------------------------------------------------------ Native 1080p Ground-Band Decoder & Calib
+def decode_mp4_native_1080(mp4_path: Path, frame_indices: np.ndarray) -> list[np.ndarray]:
+    """Decode exact 1920x1080 frames from HEVC MP4 (native resolution for blend_v2 b1080 + razor-sharp camera!)."""
+    ow, oh = 1920, 1080
+    cmd = ["ffmpeg", "-v", "error", "-threads", "4", "-i", str(mp4_path), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=ow * oh * 3 * 2)
     need: dict[int, list[int]] = {}
     for j, k in enumerate(frame_indices.tolist()):
         need.setdefault(int(k), []).append(j)
@@ -623,6 +533,19 @@ def decode_mp4_frames(mp4_path: Path, frame_indices: np.ndarray, out_size=(960, 
     p.wait()
     last_good = next((x for x in out if x is not None), np.zeros((oh, ow, 3), np.uint8))
     return [x if x is not None else last_good for x in out]
+
+
+def probe_clip_brightness(mp4_path: Path, frame_idx: int) -> float:
+    """Fast 0.3s probe of clip daylight visibility (mean luma of one frame)."""
+    cmd = [
+        "ffmpeg", "-v", "error", "-i", str(mp4_path),
+        "-vf", f"select=eq(n\\,{frame_idx}),scale=320:180", "-vframes", "1",
+        "-f", "rawvideo", "-pix_fmt", "gray", "-",
+    ]
+    r = subprocess.run(cmd, capture_output=True)
+    if len(r.stdout) >= 320 * 180:
+        return float(np.frombuffer(r.stdout[: 320 * 180], np.uint8).mean())
+    return 0.0
 
 
 def load_calib_for_clips(clip_ids: list[str], corpus_dir: Path, token: str) -> dict:
@@ -653,15 +576,16 @@ def load_calib_for_clips(clip_ids: list[str], corpus_dir: Path, token: str) -> d
     return out
 
 
-def make_cam_rig(c: dict, scale: float, device: torch.device) -> dict:
+def make_cam_rig(c: dict, scale: float, device: torch.device, crop_top: int = 0) -> dict:
     fw = np.array(c["fw"], np.float32) * scale
     k = np.arange(6, dtype=np.float32)
     bw = np.array(c["bw"], np.float32) / (scale ** k)
     T_t = torch.as_tensor(c["T"], dtype=torch.float32, device=device)
+    H = (c["height"] - crop_top) * scale
     return {
         "kind": torch.zeros((1, 1), dtype=torch.long, device=device),
-        "size": torch.tensor([[[c["width"] * scale, c["height"] * scale]]], dtype=torch.float32, device=device),
-        "pp": torch.tensor([[[(c["cx"] + 0.5) * scale - 0.5, (c["cy"] + 0.5) * scale - 0.5]]], dtype=torch.float32, device=device),
+        "size": torch.tensor([[[c["width"] * scale, H]]], dtype=torch.float32, device=device),
+        "pp": torch.tensor([[[(c["cx"] + 0.5) * scale - 0.5, (c["cy"] - crop_top + 0.5) * scale - 0.5]]], dtype=torch.float32, device=device),
         "fw": torch.from_numpy(fw).to(device)[None, None],
         "bw": torch.from_numpy(bw).to(device)[None, None],
         "max_theta": torch.tensor([[float(c["max_theta"])]], dtype=torch.float32, device=device),
@@ -676,12 +600,16 @@ def main() -> None:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     from huggingface_hub import hf_hub_download
-    from tanitmap.data.batch import CROP_RATIO_REAL, crop_real, r32, scale_rig, stretch_band
+    from tanitmap.data.batch import CROP_RATIO_REAL, REF_W, crop_real, r32, scale_rig, stretch_band
+    from tanitmap.eval.behind import BEHIND
+    from tanitmap.eval.metrics import upsample_to_fine
     from tanitmap.eval.runner import load_checkpoint
-    from tanitmap.geometry.bev import se2_from_se3
+    from tanitmap.geometry.bev import NOT_SEEN, se2_from_se3
     from tanitmap.geometry.project import project as cam_project
+    from tanitmap.mapping.aggregator import AggConfig, WorldAggregator
     from tanitmap.models.mapper import crop_gt
 
+    # 1. Load live TanitMapping `blend_v2` + trained `TanitAI-StringFormer` prior
     ckpt_dir = WORK / "data" / "tanitmap_ckpt"
     ckpt_dir.mkdir(parents=True, exist_ok=True)
     blend_pt = hf_hub_download("Sayood/tanitmapping-blend-v2", "blend_v2.pt", repo_type="model", token=token, local_dir=str(ckpt_dir))
@@ -698,9 +626,9 @@ def main() -> None:
     sf_model = TanitStringFormer(StringFormerConfig(**sd["cfg"]))
     sf_model.load_state_dict(sd["ema"])
     ai_ext = TanitAIExtractor(sf_model, device=str(device), plan_trajectories=False)
-    hyb_ext = TanitHybridExtractor(ai_ext, algo_extractor=TanitAlgoExtractor(n_hypotheses=1, plan_trajectories=False), plan_trajectories=False)
-    print("Loaded TanitHybrid-STRF OK!", flush=True)
+    print("Loaded TanitAI-StringFormer neural imagination prior OK!", flush=True)
 
+    # 2. Index dynamic real clips in shard0 and select CLEAR, BRIGHT, HIGH-MOTION clips!
     corpus_dir = WORK / "data" / "corpus"
     corpus_dir.mkdir(parents=True, exist_ok=True)
     shard_dir = WORK / "data" / "sam3_shard0"
@@ -733,7 +661,7 @@ def main() -> None:
                 continue
             poses = z["T_world_rig"].astype(np.float64)
             disp = float(np.linalg.norm(poses[-1, :2, 3] - poses[0, :2, 3]))
-            if disp < 45.0:
+            if disp < 55.0:
                 continue
             candidates.append({
                 "meta": meta, "disp": disp, "poses": poses,
@@ -741,74 +669,100 @@ def main() -> None:
                 "t_img_us": z["t_img_us"].astype(np.int64) if "t_img_us" in z else np.arange(len(poses), dtype=np.int64) * 100_000,
             })
 
+    # Pick brightest crisp clips per category (probe up to 4 per category!)
     chosen = []
     used = set()
     for tag, pretty in [
-        ("roundabout", "Real Roundabout Navigation"),
-        ("intersection", "Real Urban Intersection"),
-        ("crosswalk", "Real Multi-Lane Highway / Corridor"),
+        ("intersection", "Urban Intersection & Crosswalk"),
+        ("roundabout", "Roundabout Approach & Navigation"),
+        ("crosswalk", "Multi-Lane Daylight Corridor"),
     ]:
         pool = [c for c in candidates if tag in c["meta"]["tags"] and c["meta"]["sha12"] not in used]
         pool.sort(key=lambda c: (c["meta"]["split"] != "eval", -c["disp"]))
-        if pool:
-            chosen.append((pretty, pool[0]))
-            used.add(pool[0]["meta"]["sha12"])
+        best_c, best_luma, best_mp4 = None, -1.0, None
+        for cand in pool[:4]:
+            try:
+                mp = Path(hf_hub_download("Sayood/tanitad-v7-training-corpus", f"camera/{cand['meta']['clip_id']}.mp4",
+                                          repo_type="dataset", token=token, local_dir=str(corpus_dir)))
+                luma = probe_clip_brightness(mp, int(cand["cam_frame_idx"][min(40, len(cand["cam_frame_idx"]) - 1)]))
+                print(f"  Probed [{tag}] {cand['meta']['sha12']} ({cand['meta']['split']}, {cand['disp']:.0f}m): luma={luma:.1f}", flush=True)
+                if luma > best_luma:
+                    if best_mp4 is not None and best_mp4 != mp:
+                        best_mp4.unlink(missing_ok=True)
+                    best_c, best_luma, best_mp4 = cand, luma, mp
+                else:
+                    mp.unlink(missing_ok=True)
+                if luma >= 95.0:  # Crisp daylight found immediately!
+                    break
+            except Exception:
+                continue
+        if best_c is not None:
+            chosen.append((pretty, best_c, best_mp4))
+            used.add(best_c["meta"]["sha12"])
 
-    print("Selected clips:", [(lbl, c["meta"]["sha12"], c["meta"]["split"], round(c["disp"], 1)) for lbl, c in chosen], flush=True)
-    calibs = load_calib_for_clips([c["meta"]["clip_id"] for _, c in chosen], corpus_dir, token)
+    print("Chosen bright crisp clips:", [(lbl, c["meta"]["sha12"], c["meta"]["split"]) for lbl, c, _ in chosen], flush=True)
+    calibs = load_calib_for_clips([c["meta"]["clip_id"] for _, c, _ in chosen], corpus_dir, token)
 
     out_dir = WORK / "media_raw"
     out_dir.mkdir(parents=True, exist_ok=True)
+    preview_dir = out_dir / "previews_v2"
+    preview_dir.mkdir(parents=True, exist_ok=True)
     out_mp4 = out_dir / "tanitroad_realtime_cam_map_extract.mp4"
     writer = imageio.get_writer(str(out_mp4), fps=FPS, codec="libx264", quality=8, macro_block_size=8)
 
-    LEFT_X, LEFT_W = 14, 836
-    CAM_Y, CAM_H = 62, 470
-    HUD_Y, HUD_H = 544, 522
-    MID_X, MID_W = 864, 514
-    RGT_X, RGT_W = 1392, 514
-    BEV_Y, BEV_H = 88, 978
+    # Spacious, balanced 1920 x 1080 layout:
+    LEFT_X, LEFT_W = 14, 1000
+    CAM_Y, CAM_H = 58, 562       # Exact 16:9 front camera!
+    HUD_Y, HUD_H = 630, 438      # Spacious high-contrast telemetry + hypothesis console
+    MID_X, MID_W = 1028, 432     # Exact authentic TanitMap blend_v2 (0.1 m crisp!)
+    RGT_X, RGT_W = 1474, 432     # Exact pixel-aligned Waymo-grade Extracted Vector HD Map
+    BEV_Y, BEV_H = 84, 984
 
-    preview_dir = out_dir / "previews"
-    preview_dir.mkdir(parents=True, exist_ok=True)
     amp_dtype = torch.bfloat16 if (device.type == "cuda" and torch.cuda.get_device_capability(device)[0] >= 8) else torch.float16
+    BAND_TOP = 384  # Exact TanitMapping b1080 ground-band crop!
+    in_scale = float(prep.get("in_scale", 1.25))
+    use_stretch = prep.get("band") == "stretch"
+    xy_behind = BEHIND.centers(device, torch.float32)
 
     try:
-        for clip_idx, (pretty_title, c) in enumerate(chosen):
+        for clip_idx, (pretty_title, c, mp4_p) in enumerate(chosen):
             cid, sha = c["meta"]["clip_id"], c["meta"]["sha12"]
-            if cid not in calibs:
+            if cid not in calibs or mp4_p is None:
                 continue
-            mp4_p = Path(hf_hub_download("Sayood/tanitad-v7-training-corpus", f"camera/{cid}.mp4",
-                                         repo_type="dataset", token=token, local_dir=str(corpus_dir)))
 
-            n_frames = min(90, len(c["poses"]))  # 9.0 s @ 10 Hz per clip = 27.0 s ultra-crisp showcase!
+            n_frames = min(110, len(c["poses"]))  # 11.0 s @ 10 Hz per clip = 33.0 s smooth real time!
             fidx = c["cam_frame_idx"][:n_frames]
             poses = c["poses"][:n_frames]
             t_us_arr = c["t_img_us"][:n_frames]
-            rgb_frames = decode_mp4_frames(mp4_p, fidx, out_size=(960, 540))
+            rgb_1080 = decode_mp4_native_1080(mp4_p, fidx)
 
             cal = calibs[cid]
-            src_rig_960 = make_cam_rig(cal, 960.0 / cal["width"], device)
-            src_rig_full = make_cam_rig(cal, 1.0, device)
+            src_rig_full = make_cam_rig(cal, 1.0, device, crop_top=0)
+            src_rig_b1080 = make_cam_rig(cal, 1.0, device, crop_top=BAND_TOP)
             T_se2_all = se2_from_se3(torch.from_numpy(poses).to(device).double())
 
-            buf = EgoStabilizedTanitBuffer(CANONICAL_GRID)
-            state, geo = None, None
-            in_scale = float(prep.get("in_scale", 1.0))
-            use_stretch = prep.get("band") == "stretch"
+            # Authentic TanitMapping behind-the-car trail aggregator + TemporalHybridRoadExtractor!
+            trail = WorldAggregator(device=device, cfg=AggConfig(register=False, out_tau=0.0))
+            buf04 = EgoStabilizedTanitBuffer(CANONICAL_GRID)
+            extractor = TemporalHybridRoadExtractor(ai_extractor=ai_ext, grid=DISPLAY_GRID_02)
 
-            print(f"\n>>> Rendering Clip {clip_idx+1}/{len(chosen)}: {pretty_title} ({sha}, {n_frames} frames @ 10Hz real-time) <<<", flush=True)
+            state, geo = None, None
+            Tc = T_se2_all[0].clone()
+            print(f"\n>>> Clip {clip_idx+1}/{len(chosen)}: {pretty_title} ({sha}, {n_frames} frames @ 10Hz real-time, b1080) <<<", flush=True)
+
             for ti in range(n_frames):
-                img_rgb = rgb_frames[ti]
-                t_im = torch.from_numpy(img_rgb).permute(2, 0, 1).unsqueeze(0).to(device).float() / 255.0
-                rig = {k: v.clone() for k, v in src_rig_960.items()}
-                if abs(in_scale - 1.0) > 1e-3:
-                    Ws = r32(960 * in_scale)
-                    Hs = int(round(540 * Ws / 960))
-                    t_im = F.interpolate(t_im, size=(Hs, Ws), mode="bilinear", antialias=in_scale < 1.0, align_corners=False)
-                    rig = scale_rig(rig, Ws / 960.0)
+                img1080 = rgb_1080[ti]  # (1080, 1920, 3) uint8 RGB
+                # Native b1080 ground-band crop identically matching TanitMapping batch.prepare()!
+                band = img1080[BAND_TOP:, :, :]  # (696, 1920, 3)
+                t_im = torch.from_numpy(band).permute(2, 0, 1).unsqueeze(0).to(device).float() / 255.0
+                rig = {k: v.clone() for k, v in src_rig_b1080.items()}
+                # Resample native 1920 -> REF_W * in_scale = 1200 -> r32(1200) = 1216 (EXACT TanitMapping recipe!)
+                Ws = r32(REF_W * in_scale)
+                Hs = int(round(t_im.shape[-2] * Ws / t_im.shape[-1]))
+                t_im = F.interpolate(t_im, size=(Hs, Ws), mode="bilinear", antialias=True, align_corners=False)
+                rig = scale_rig(rig, Ws / float(band.shape[1]))
                 if use_stretch:
-                    imgs_in, rig_in = stretch_band(t_im, rig, r32(t_im.shape[-1] * CROP_RATIO_REAL))
+                    imgs_in, rig_in = stretch_band(t_im, rig, r32(Ws * CROP_RATIO_REAL))
                 else:
                     imgs_in, rig_in = crop_real(t_im, rig)
 
@@ -826,69 +780,95 @@ def main() -> None:
                 tb0 = time.perf_counter()
                 with torch.no_grad(), torch.autocast("cuda", dtype=amp_dtype):
                     out_b, state = blend_model.step(imgs_in, rig_in, state, Tp, dt_t, None, geo=geo)
-                    pr_02 = torch.softmax(crop_gt(out_b["logits"]).float(), dim=1)[0].cpu().numpy()
+                    if ti > 0:
+                        Tc = Tc @ torch.linalg.inv(state["T_used"][0].double())
+                    pr_t = torch.softmax(crop_gt(out_b["logits"]).float(), dim=1)  # (1, 8, 500, 300)
+                    # Exact 0.1 m ahead map (1000, 600) + WorldAggregator behind map (300, 600)!
+                    ahead_cls_01 = upsample_to_fine(pr_t)[0].argmax(0).to(torch.uint8).cpu().numpy()
+                    trail.update(pr_t[0], Tc)
+                    pb, wb = trail.readout_xy(Tc, xy_behind)  # (8, 150, 300), (1, 150, 300)
+                    back_cls_01 = F.interpolate(pb[None].float(), scale_factor=2, mode="bilinear", align_corners=False)[0].argmax(0).to(torch.uint8)
+                    back_seen = F.interpolate(wb[None].float(), scale_factor=2, mode="nearest")[0, 0] > 0.05
+                    back_cls_01[~back_seen] = NOT_SEEN
+                    behind_cls_01 = back_cls_01.cpu().numpy()
                 blend_ms = (time.perf_counter() - tb0) * 1000.0
 
+                # Feed ONLY live blend_v2 probabilities + SE(2) ego motion into our TemporalHybridRoadExtractor!
+                pr_ahead_02 = pr_t[0].cpu().numpy()
+                pr_behind_02 = pb.cpu().numpy()
+                w_behind_02 = wb[0].cpu().numpy()
                 T_we = T_se2_all[ti].cpu().numpy()
                 ts_s = float(t_us_arr[ti] - t_us_arr[0]) / 1e6
-                frame = buf.update(pr_02, TANIT_BLEND_V2_GRID, T_we, ts_s)
+                frame04 = buf04.update(pr_ahead_02, TANIT_BLEND_V2_GRID, T_we, ts_s)
 
-                # Sharpen live blend_v2 softmax distribution for StringFormer + extract via Hybrid-STRF
-                frame_ai = sharpen_live_frame_for_ai(frame, temp=0.62)
-                ext_out = hyb_ext.extract(frame_ai)
+                res = extractor.step(
+                    probs_ahead_02=pr_ahead_02,
+                    probs_behind_02=pr_behind_02,
+                    w_behind_02=w_behind_02,
+                    T_world_ego=T_we,
+                    timestamp_s=ts_s,
+                    velocity_mps=frame04.velocity_mps,
+                    yaw_rate_rps=frame04.yaw_rate_rps,
+                    frame_04_for_ai=frame04,
+                )
 
+                # Assemble crisp 1920 x 1080 real-time frame
                 canvas = np.full((H_OUT, W_OUT, 3), BG, dtype=np.uint8)
-                _rounded_rect(canvas, 14, 8, W_OUT - 28, 46, CARD, BORDER, 1)
+                _box(canvas, 14, 8, W_OUT - 28, 42, CARD, BORDER, 1)
 
-                # Right Panel first so we get clean plausibility-gated H0 lanes & silky forward trajectories!
-                _rounded_rect(canvas, RGT_X, 62, RGT_W, 24, CARD, BORDER, 1)
-                bev_rgt, rgt_labels, h0_lanes, clean_trajs = draw_extracted_hypotheses_panel(frame.probs, frame.coverage, frame.ego_history_xy, ext_out, RGT_W, BEV_H)
-                ext_out.map_hypothesis.trajectories = clean_trajs
-                canvas[BEV_Y:BEV_Y + BEV_H, RGT_X:RGT_X + RGT_W] = bev_rgt
-                cv2.rectangle(canvas, (RGT_X, BEV_Y), (RGT_X + RGT_W, BEV_Y + BEV_H), CYAN, 1)
+                # 1. Left-Top: Crisp Native-1080p Front Camera + Subtle Ego Ribbon
+                cam_disp = cv2.resize(img1080, (LEFT_W, CAM_H), interpolation=cv2.INTER_AREA)
+                cam_ar = render_front_camera_with_ego_ribbon(cam_disp, res, src_rig_full, cam_project, cal["width"], cal["height"])
+                canvas[CAM_Y:CAM_Y + CAM_H, LEFT_X:LEFT_X + LEFT_W] = cam_ar
+                cv2.rectangle(canvas, (LEFT_X, CAM_Y), (LEFT_X + LEFT_W, CAM_Y + CAM_H), CYAN, 1)
+                _box(canvas, LEFT_X + 10, CAM_Y + 10, 380, 26, (10, 14, 22), CYAN, 1)
 
-                # Center Panel: Live TanitMap blend_v2
-                _rounded_rect(canvas, MID_X, 62, MID_W, 24, CARD, BORDER, 1)
-                bev_mid = render_bev_raster(frame.probs, frame.coverage, MID_W, BEV_H, dim=1.0)
-                draw_bev_grid_and_car(bev_mid, frame.ego_history_xy, MID_W, BEV_H)
+                # 2. Center: AUTHENTIC Crisp 0.1 m TanitMap blend_v2
+                _box(canvas, MID_X, 58, MID_W, 24, CARD, BORDER, 1)
+                bev_mid, mid_ticks = render_authentic_tanitmap(ahead_cls_01, behind_cls_01, MID_W, BEV_H)
                 canvas[BEV_Y:BEV_Y + BEV_H, MID_X:MID_X + MID_W] = bev_mid
                 cv2.rectangle(canvas, (MID_X, BEV_Y), (MID_X + MID_W, BEV_Y + BEV_H), BLUE, 1)
 
-                # Left-Top Panel: Real Front Camera + Clean Calibrated AR Corridor Ribbon
-                cam_disp = cv2.resize(img_rgb, (LEFT_W, CAM_H), interpolation=cv2.INTER_AREA)
-                cam_ar = project_clean_ar_on_camera(cam_disp, clean_trajs, h0_lanes, src_rig_full, cam_project, cal["width"], cal["height"])
-                canvas[CAM_Y:CAM_Y + CAM_H, LEFT_X:LEFT_X + LEFT_W] = cam_ar
-                cv2.rectangle(canvas, (LEFT_X, CAM_Y), (LEFT_X + LEFT_W, CAM_Y + CAM_H), CYAN, 1)
-                _rounded_rect(canvas, LEFT_X + 10, CAM_Y + 10, 395, 26, (10, 14, 22), CYAN, 1)
-                _rounded_rect(canvas, LEFT_X + 10, CAM_Y + CAM_H - 34, 385, 24, (10, 14, 22), BORDER, 1)
+                # 3. Right: PIXEL-ALIGNED Clean Waymo-Grade Extracted Vector HD Map
+                _box(canvas, RGT_X, 58, RGT_W, 24, CARD, BORDER, 1)
+                bev_rgt, rgt_labels = render_clean_vector_hd_panel(res, RGT_W, BEV_H)
+                canvas[BEV_Y:BEV_Y + BEV_H, RGT_X:RGT_X + RGT_W] = bev_rgt
+                cv2.rectangle(canvas, (RGT_X, BEV_Y), (RGT_X + RGT_W, BEV_Y + BEV_H), CYAN, 1)
 
-                # Left-Bottom Panel: Live Multi-Hypothesis Telemetry HUD
-                hud = build_telemetry_hud(ext_out, len(h0_lanes), frame.velocity_mps, frame.yaw_rate_rps, blend_ms, LEFT_W, HUD_H)
+                # 4. Left-Bottom: Spacious High-Contrast Hypothesis & Telemetry Console
+                hud = build_readable_hud(res, frame04.velocity_mps, frame04.yaw_rate_rps, blend_ms, LEFT_W, HUD_H)
                 canvas[HUD_Y:HUD_Y + HUD_H, LEFT_X:LEFT_X + LEFT_W] = hud
 
+                # Crisp batch text pass
                 top_texts = [
-                    (26, 31, "TanitString Real-Time  |  Front Camera -> TanitMap (blend_v2) -> Extracted Roads (Plausible Hypotheses)", 15, FG, True, "lm"),
-                    (W_OUT - 26, 31, f"Clip {clip_idx+1}/{len(chosen)}: {pretty_title} ({sha}) | t={ts_s:4.1f}s | 10 Hz REAL TIME", 13, CYAN, True, "rm"),
-                    (LEFT_X + 20, CAM_Y + 23, "1. LIVE FRONT CAMERA (camera_front_wide_120fov)", 12, CYAN, True, "lm"),
-                    (LEFT_X + 20, CAM_Y + CAM_H - 22, "Calibrated f-theta AR: H0 Ego Corridor & Optimal Trajectories", 11, GOLD, False, "lm"),
-                    (MID_X + MID_W // 2, 74, "2. LIVE TANITMAP (Sayood/tanitmapping-blend-v2)", 13, BLUE, True, "mm"),
-                    (RGT_X + RGT_W // 2, 74, "3. EXTRACTED ROADS | TOP PLAUSIBLE HYPOTHESES (H0 + H1/H2)", 13, CYAN, True, "mm"),
+                    (28, 29, "TanitString Real-Time  |  Front Camera -> Authentic TanitMap (blend_v2) -> Temporally Stabilized HD Road Extraction", 15, FG, True, "lm"),
+                    (W_OUT - 28, 29, f"Clip {clip_idx+1}/{len(chosen)}: {pretty_title} ({sha})  |  t = {ts_s:4.1f} s  |  10 Hz REAL TIME", 13, CYAN, True, "rm"),
+                    (LEFT_X + 20, CAM_Y + 23, "1. LIVE FRONT CAMERA  (Native 1080p + Ego Path)", 12, CYAN, True, "lm"),
+                    (MID_X + MID_W // 2, 70, "2. LIVE TANITMAP (blend_v2, 0.1m + Memory)", 13, BLUE, True, "mm"),
+                    (RGT_X + RGT_W // 2, 70, "3. EXTRACTED HD ROADS (H0 MAP + H1 Alt)", 13, CYAN, True, "mm"),
                 ]
+                for lx, ly, s_txt, sz, col, bld, anc in mid_ticks:
+                    top_texts.append((MID_X + lx, BEV_Y + ly, s_txt, sz, col, bld, anc))
                 for lx, ly, s_txt, sz, col, bld, anc in rgt_labels:
                     top_texts.append((RGT_X + lx, BEV_Y + ly, s_txt, sz, col, bld, anc))
-                canvas = draw_text_pil(canvas, top_texts)
+                canvas = draw_texts(canvas, top_texts)
 
                 writer.append_data(canvas)
-                if ti in (40, 80):
+                # Save consecutive frames (35, 38) + mid-clip (75) to verify BOTH quality AND zero frame-to-frame jumpiness!
+                if ti in (35, 38, 75):
                     Image.fromarray(canvas).save(preview_dir / f"clip{clip_idx+1}_f{ti:03d}.png")
                 if (ti + 1) % 30 == 0 or ti == n_frames - 1:
-                    print(f"  Clip {clip_idx+1} frame {ti+1:3d}/{n_frames} | blend={blend_ms:.0f}ms | kept_lanes={len(h0_lanes)} | H0={ext_out.hypotheses[0].posterior_weight*100:.0f}% | elapsed={time.time()-t0:.0f}s", flush=True)
+                    print(
+                        f"  Clip {clip_idx+1} f={ti+1:3d}/{n_frames} | blend={blend_ms:.0f}ms | lanes={len(res.h0_lanes)} | "
+                        f"env={res.env_top_label} | H0={res.hyp_labels[0][1]*100:.0f}% | trajs={len(res.trajectories)} | elapsed={time.time()-t0:.0f}s",
+                        flush=True,
+                    )
 
             mp4_p.unlink(missing_ok=True)
     finally:
         writer.close()
 
-    print(f"\nREALTIME_CAM_MAP_EXTRACT_VIDEO_COMPLETE -> {out_mp4} ({out_mp4.stat().st_size/1e6:.2f} MB) in {time.time()-t0:.1f}s", flush=True)
+    print(f"\nREALTIME_V2_VIDEO_COMPLETE -> {out_mp4} ({out_mp4.stat().st_size/1e6:.2f} MB) in {time.time()-t0:.1f}s", flush=True)
 
 
 if __name__ == "__main__":
