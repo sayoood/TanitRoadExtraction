@@ -1,0 +1,40 @@
+# Secrets & credentials (NEVER commit)
+Keys.txt
+keys.txt
+*.key
+.env
+.secrets/
+
+# Large model checkpoints, raw dataset archives & temporary caches (live on Colab / HF / local scratch)
+*.pt
+*.pth
+*.ckpt
+*.onnx
+*.engine
+*.arrow
+*.tar
+*.tar.zst
+*.npz
+*.parquet
+data/
+runs/
+cache/
+checkpoints/
+work/
+media_raw/
+
+# Python & LaTeX build artifacts
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+paper/*.aux
+paper/*.log
+paper/*.out
+paper/*.bbl
+paper/*.blg
+paper/*.toc
+paper/*.fls
+paper/*.fdb_latexmk
+paper/*.synctex.gz

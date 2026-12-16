@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tanitroad"
+version = "1.0.0"
+description = "TanitString: String-Theoretic, AI-Driven, Algorithmic, and Hybrid Road Geometry, Topology & Optimal Trajectory Extraction from TanitMapping BEV Maps and Ego Motion"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+    "scipy>=1.11",
+    "torch>=2.1",
+    "shapely>=2.0",
+    "networkx>=3.1",
+    "scikit-image>=0.21",
+    "pyarrow>=14.0",
+    "matplotlib>=3.8",
+    "einops>=0.7",
+]
+
+[tool.setuptools.packages.find]
+include = ["tanitroad*"]

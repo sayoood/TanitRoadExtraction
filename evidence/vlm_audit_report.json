@@ -1,0 +1,82 @@
+{
+  "scenarios": {
+    "roundabout": {
+      "gemini": {
+        "error": "gemini_failed: HTTPSConnectionPool(host='generativelanguage.googleapis.com', port=443): Read timed out. (read timeout=45)"
+      },
+      "openrouter": {
+        "algo_score": 6.9,
+        "ai_score": 6.8,
+        "hybrid_score": 7.1,
+        "winner": "hybrid",
+        "rationale": "System C (Hybrid-STRF) provides the most accurate representation of the roundabout structure.",
+        "provider": "openrouter:openai/gpt-4o-mini"
+      }
+    },
+    "four_way": {
+      "gemini": {
+        "error": "gemini_failed: HTTPSConnectionPool(host='generativelanguage.googleapis.com', port=443): Read timed out. (read timeout=45)"
+      },
+      "openrouter": {
+        "algo_score": 6.73,
+        "ai_score": 6.48,
+        "hybrid_score": 5.8,
+        "winner": "algo",
+        "rationale": "System A (Algo-STRF) achieved the highest score in road extraction accuracy.",
+        "provider": "openrouter:openai/gpt-4o-mini"
+      }
+    },
+    "highway_split": {
+      "gemini": {
+        "error": "gemini_failed: HTTPSConnectionPool(host='generativelanguage.googleapis.com', port=443): Read timed out. (read timeout=45)"
+      },
+      "openrouter": {
+        "error": "openrouter_failed: qwen/qwen2.5-vl-72b-instruct:HTTP_402"
+      }
+    },
+    "unmarked_occluded": {
+      "gemini": {
+        "error": "gemini_failed: HTTPSConnectionPool(host='generativelanguage.googleapis.com', port=443): Read timed out. (read timeout=45)"
+      },
+      "openrouter": {
+        "algo_score": 6.5,
+        "ai_score": 7.5,
+        "hybrid_score": 8.0,
+        "winner": "hybrid",
+        "rationale": "System C demonstrates the most accurate road extraction with clearer lane delineation.",
+        "provider": "openrouter:openai/gpt-4o-mini"
+      }
+    },
+    "pittsburgh_real_hd": {
+      "gemini": {
+        "error": "gemini_failed: HTTPSConnectionPool(host='generativelanguage.googleapis.com', port=443): Read timed out. (read timeout=45)"
+      },
+      "openrouter": {
+        "algo_score": 6.5,
+        "ai_score": 7.5,
+        "hybrid_score": 7.0,
+        "winner": "ai",
+        "rationale": "System B (AI-StringFormer) demonstrates the best overall performance in road extraction accuracy.",
+        "provider": "openrouter:openai/gpt-4o-mini"
+      }
+    },
+    "real_tanit_roundabout": {
+      "gemini": {
+        "error": "gemini_failed: HTTPSConnectionPool(host='generativelanguage.googleapis.com', port=443): Read timed out. (read timeout=45)"
+      },
+      "openrouter": {
+        "error": "openrouter_failed: qwen/qwen2.5-vl-72b-instruct:HTTP_402"
+      }
+    }
+  },
+  "ngc_peer_review": {
+    "error": "ngc_failed: meta/llama-3.3-70b-instruct:HTTP_410"
+  },
+  "summary": {
+    "n_judgments": 4,
+    "mean_algo_score": 6.66,
+    "mean_ai_score": 7.07,
+    "mean_hybrid_score": 6.97,
+    "hybrid_win_rate": 0.5
+  }
+}

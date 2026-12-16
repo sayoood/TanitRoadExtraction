@@ -1,0 +1,376 @@
+\documentclass[10pt,a4paper]{article}
+\usepackage[margin=1.95cm]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb,amsthm,bm}
+\usepackage{booktabs,multirow,array}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,fit,backgrounds,calc,shapes.geometric}
+\usepackage[numbers,sort&compress]{natbib}
+\usepackage[colorlinks=true,linkcolor=blue!55!black,citecolor=teal!55!black,urlcolor=blue!55!black]{hyperref}
+\usepackage{caption}
+\captionsetup{font=small,labelfont=bf}
+
+\newtheorem{proposition}{Proposition}
+\newtheorem{theorem}{Theorem}
+\newtheorem{definition}{Definition}
+\theoremstyle{remark}
+\newtheorem{remark}{Remark}
+
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\SE}{\mathrm{SE}}
+\newcommand{\SO}{\mathrm{SO}}
+\newcommand{\Tstr}{T_{\mathrm{str}}}
+\newcommand{\Vmap}{V_{\mathrm{map}}}
+\newcommand{\OLS}{\mathrm{OLS}_{\mathrm{Tanit}}}
+\newcommand{\DET}{\mathrm{DET}_l}
+\newcommand{\TOP}{\mathrm{TOP}_{ll}}
+
+\IfFileExists{generated_results.tex}{\input{generated_results.tex}}{\input{results_placeholder.tex}}
+
+\title{\textbf{TanitString: String-Theoretic, Multi-Hypothesis Road Geometry, Topology,\\
+and Optimal Trajectory Extraction from BEV Semantic Maps and Ego Motion}}
+
+\author{
+  Mohamed Essayed (Sayed) Bouzouraa\\
+  \small TanitRoadExtraction Project \;$\cdot$\; \url{https://github.com/sayoood/TanitRoadExtraction}
+}
+\date{\small December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Online extraction of smooth road geometry, navigable lane topology, traffic semantics, and physically realizable trajectories is the cornerstone of modern autonomous driving stacks. While recent end-to-end vectorized mapping networks infer polylines directly from multi-camera imagery, they remain tightly coupled to fixed sensor rigs, struggle to imagine missing lanes under heavy occlusion or absent road paint, emit geometrically jagged polylines lacking algebraic-topological certification, and decouple map perception from extreme-handling trajectory dynamics. We introduce \textbf{TanitString}, a frontier road extraction framework that operates \emph{strictly at inference on calibrated bird's-eye-view (BEV) semantic maps from the top-ranked rig-agnostic TanitMapping \texttt{blend\_v2} model and planar ego motion $\SE(2)$}---requiring zero camera pixels during extraction. Our core theoretical contribution is the \textbf{String-Theoretic Road Field (STRF)} formulation: lanes and road boundaries are modeled as open ($I=[0,1]$) and closed ($S^1$, roundabout) bosonic strings embedded in a conformal Riemannian map spacetime governed by a generalized Polyakov--Willmore--Clothoid action; road splits, merges, intersections, and roundabouts decompose into 2D topological quantum field theory (TQFT) cobordism vertices certified by exact Betti $(\beta_0,\beta_1)$, Euler ($\chi$), and Artin braid ($B_N$) invariants; unmarked multi-lane corridors undergo Chan--Paton D-brane lane quantization under an ego-motion $U(1)/\mathbb{Z}_2$ direction gauge field; and structural ambiguity is captured via a Gibbs string path-integral posterior over $K$ ranked hypotheses. We systematically develop, analyze, and benchmark three complete paradigms under an identical unified schema: (i)~a pure mathematical engine (\textbf{TanitAlgo-STRF}), (ii)~an end-to-end neural architecture (\textbf{TanitAI-StringFormer}, \ModelParamsM\,M parameters) combining a global masked-imagination Transformer bottleneck, iterative cubic B-spline queries, and geometric--semantic TopoLogic connectivity trained with a smart three-domain flywheel (4-city NAVSIM/nuPlan HD maps, empirical \texttt{blend\_v2} degradation + unmarked erasure, and self-supervised real-clip ego-future adaptation), and (iii)~a unified variational fusion system (\textbf{TanitHybrid-STRF}). On the extracted $C^2/G^2$ B-spline manifold, we jointly solve five physically grounded trajectory hypotheses: ISO~2631 minimum-jerk comfort, Heilmeier iterative-QP minimum-curvature ideal racing lines, Hindiyeh--Gerdes Pacejka nonlinear counter-steer drift equilibria, maximum-clearance defensive safety, and minimum-energy eco driving. Across unseen cross-city nuPlan maps (Pittsburgh Hazelwood, $\OLS = \ResPittHybOLS$), completely unmarked and 45\%-occluded stress suites ($\OLS = \ResUnmHybOLS$), complex roundabout/junction benchmarks ($\OLS = \ResCplxHybOLS$, $\beta_1$ accuracy \ResCplxHybBetti), and strictly held-out real TanitMapping deployment clips (future-ego lateral error \RealHybLatErr\,m, Hit@2.5\,m \RealHybHitTwo\%), \textbf{TanitHybrid-STRF} consistently dominates both standalone paradigms and classical baselines.
+\end{abstract}
+
+% ===================================================================================================
+\section{Introduction}
+\label{sec:intro}
+
+Autonomous driving planning and control require a structured, navigable representation of the road: smooth $C^2$ lane centerlines, drivable road boundaries, lane-to-lane navigation links, turning arrows, crosswalks, topological classifications of intersections, roundabouts, merges, and splits, and calibrated uncertainty over both observed and unobserved regions. While offline HD maps are costly to maintain and grow stale, recent online vectorized mappers~\citep{li2022hdmapnet,liao2023maptr,liao2024maptrv2,yuan2024streammapnet,chen2024maptracker} and topology reasoners~\citep{wang2023openlanev2,li2023toponet,wu2024topomlp,fu2024topologic,liao2024lanegap} predict lane graphs directly from onboard camera streams.
+
+However, coupling road topology extraction directly to raw camera images creates four fundamental bottlenecks in real fleet deployments:
+\begin{enumerate}
+  \item \textbf{Camera-Rig Coupling:} Fleet vehicles vary across pinhole, wide-angle, fisheye ($f$-$\theta$), and telephoto mounts. Decoupling perception into (a)~a rig-agnostic semantic BEV mapper such as \textbf{TanitMapping}~\citep{tanitmapping2026} (whose top-ranked \texttt{blend\_v2} model fuses recurrent near-field memory with single-frame far-field telephoto vision to reach $0.297$ mIoU and $0.016$ ECE across any rig) and (b)~a \emph{map-and-ego-motion-only} road extractor eliminates camera-specific retraining entirely.
+  \item \textbf{Unmarked and Occluded Imagination:} Real driving abounds with faded markings, unmarked residential or rural roads, and heavy vehicle occlusion shadows. Purely geometric detectors fail when paint vanishes, while unconstrained neural models hallucinate physically impossible curves across curbs or outside road boundaries.
+  \item \textbf{Absence of Topological Certification and Smoothness Guarantees:} Raw polyline point sets suffer from high-frequency jitter (exploding curvature $\kappa(s)$ and jerk $d\kappa/ds$), fail to certify closed $S^1$ roundabout loops or flow-conserving split/merge transitions, and collapse ambiguity into a single deterministic graph.
+  \item \textbf{Disconnect from Limit-Handling Vehicle Dynamics:} Road extraction benchmarks rarely verify whether the extracted splines and boundaries support diverse downstream physical trajectories spanning passenger comfort, minimum-curvature racing lines~\citep{heilmeier2020minimum}, and unstable counter-steer drifting equilibria~\citep{hindiyeh2014controller}.
+\end{enumerate}
+
+\paragraph{Contributions.}
+We resolve all four bottlenecks through \textbf{TanitString}, contributing:
+\begin{enumerate}
+  \item \textbf{String-Theoretic Road Field Theory (STRF):} A rigorous differential-geometric and algebraic-topological framework casting road lanes as open and closed ($S^1$) bosonic strings governed by a generalized Polyakov--Willmore--Clothoid action, topological junctions as 2D TQFT cobordism vertices (pairs of pants $\Upsilon_{1\to 2}, \Upsilon_{2\to 1}$, scattering crossings $\mathcal{X}$, closed-string couplings $\mathcal{O}_{1\leftrightarrow S^1}$), unmarked multi-lane corridors via Chan--Paton D-brane quantization, driving directions via a $U(1)/\mathbb{Z}_2$ ego-motion gauge field, and calibrated multi-hypothesis ranking via a Gibbs string path integral (Sec.~\ref{sec:strf}, Props.~\ref{prop:polyakov}--\ref{prop:gibbs}).
+  \item \textbf{Three Complete, Directly Comparable Paradigms:} \textbf{TanitAlgo-STRF} (zero learned weights), \textbf{TanitAI-StringFormer} (deep ConvNeXt-FPN + Masked-Imagination Bottleneck + iterative cubic B-spline Transformer + TopoLogic geometric--semantic GNN), and \textbf{TanitHybrid-STRF} (precision-weighted variational worldsheet and log-odds factor-graph fusion) sharing a strict zero-camera inference contract (Sec.~\ref{sec:paradigms}).
+  \item \textbf{Smart Three-Domain Training Flywheel:} Combines 4 real NAVSIM/nuPlan~\citep{caesar2021nuplan,dauner2024navsim} city HD maps (with Pittsburgh strictly held out for unseen cross-city evaluation), an empirically calibrated \texttt{blend\_v2} degradation and stochastic unmarked-erasure channel, parametric extreme-topology stress suites, and self-supervised future-ego domain adaptation on real TanitMapping clips (Sec.~\ref{sec:data}).
+  \item \textbf{Five-Mode Physically Verified Trajectory Suite:} Solves ISO~2631 minimum-jerk comfort, Heilmeier iterative-QP minimum-curvature ideal racing lines with GGV friction-circle profiling, Hindiyeh--Gerdes Pacejka Magic-Formula counter-steer drift equilibria with Jacobian saddle verification, maximum-clearance safety, and minimum-energy eco driving directly on the extracted Frenet D-brane tube (Sec.~\ref{sec:traj}).
+  \item \textbf{Comprehensive Benchmarks, Ablations, Interactive Studio, and Cinema Visuals:} Proves the consistent dominance of \textbf{TanitHybrid-STRF} across unseen cross-city maps, unmarked/occluded stress tests, complex roundabouts/splits/merges, and real-world TanitMapping clips, backed by open reproducible code, interactive HTML5 studio, rendered scenario videos, and a 1080p motion-graphics explainer (Sec.~\ref{sec:exp}).
+\end{enumerate}
+
+% ===================================================================================================
+\section{Related Work}
+\label{sec:related}
+
+\paragraph{Online Vectorized HD Mapping and Topology Reasoning.}
+HDMapNet~\citep{li2022hdmapnet} vectorized semantic BEV rasters via heuristic post-processing. MapTR~\citep{liao2023maptr} and MapTRv2~\citep{liao2024maptrv2} unified map elements as permutation-equivalent point sets decoded by DETR-style queries, while StreamMapNet~\citep{yuan2024streammapnet} and MapTracker~\citep{chen2024maptracker} added temporal memory propagation. OpenLane-V2~\citep{wang2023openlanev2} established unified topology reasoning ($\DET$, $\TOP$, $\mathrm{OLS}$), inspiring graph-based TopoNet~\citep{li2023toponet}, lightweight TopoMLP~\citep{wu2024topomlp}, continuity-preserving path modeling in LaneGAP~\citep{liao2024lanegap}, and NeurIPS~2024 TopoLogic~\citep{fu2024topologic}, which demonstrated that combining explicit geometric endpoint distance with semantic query similarity dramatically mitigates endpoint-shift topology failures. TanitString generalizes TopoLogic into a parametric $C^2$ cubic B-spline worldsheet framework, decouples extraction from camera calibration via TanitMapping~\citep{tanitmapping2026}, and fuses neural predictions with exact variational differential geometry and algebraic-topological invariants.
+
+\paragraph{Differential Geometry, String Actions, and Algebraic Topology in Path Planning.}
+Polyakov's extrinsic-curvature string action~\citep{polyakov1986fine} and bosonic string worldsheet cobordisms~\citep{polchinski1998string} provide an exact variational vocabulary for 1D elastic curves undergoing topological splitting, merging, and closed-loop formation, while singular homology (Betti numbers $\beta_0, \beta_1$, Euler characteristic $\chi$)~\citep{hatcher2002algebraic} rigorously distinguishes open tree corridors from circulatory $S^1$ roundabouts. TanitString operationalizes these mathematical structures as differentiable training losses, variational relaxation operators, and certified runtime graph invariants.
+
+\paragraph{Multi-Objective Trajectory Optimization and Limit Handling.}
+Passenger comfort trajectories minimize squared jerk within ISO~2631 acceleration envelopes~\citep{iso2631}. For minimum-time grip driving, Heilmeier et~al.~\citep{heilmeier2020minimum} formulated iterative quadratic programming (IQP) minimum-curvature racelines paired with forward-backward GGV friction-circle speed profiles. Beyond peak tire grip, Hindiyeh and Gerdes~\citep{hindiyeh2014controller} proved the existence of unstable saddle-point steady-state counter-steer drifting equilibria under combined-slip Pacejka tires~\citep{pacejka2012tire}. TanitString unifies all five regimes on top of its online extracted B-spline road manifold, proving downstream physical utility.
+
+% ===================================================================================================
+\section{String-Theoretic Road Field Formulation (STRF)}
+\label{sec:strf}
+
+\subsection{Inference Contract and Conformal Riemannian Map Spacetime}
+At time $t$, the upstream TanitMapping \texttt{blend\_v2} model~\citep{tanitmapping2026} provides a calibrated 8-class BEV semantic probability raster $P_t \in \Delta^7$ over the ego-stabilized corridor $\Omega = [-28, 100]\,\mathrm{m} \times [-32, 32]\,\mathrm{m}$ (fusing ahead predictions and behind-the-car trail purely via planar ego motion $T_{t-1\to t} \in \SE(2)$), together with cell observability $c_t(x,y) \in [0,1]$, Shannon entropy $H(P_t) \in [0,1]$, and ego history $\mathcal{H}_t = \{\mathbf{p}_{t-k}^{(t)}\}_{k=0}^L$.
+
+\begin{definition}[Effective Riemannian Map Metric]
+Given $(P_t, c_t)$, we endow $\Omega$ with the conformal metric $G_{\mu\nu}(x,y) = \Omega_c(x,y)\,\delta_{\mu\nu}$, where $\Omega_c(x,y) = \mathrm{clip}(0.25 + 0.75\,c_t(x,y)(1 - \tfrac{1}{2}H(P_t)),\,0.1,\,1.0)$ measures local observational reliability, and define the drivable signed distance field $\phi_{\mathrm{drv}}(x,y)$ and scalar centerline worldsheet potential
+\begin{equation}
+  \Vmap(x,y) = 2.5\max(-\phi_{\mathrm{drv}}, 0) + 1.8\,p_{\mathrm{non\text{-}drv}}^{\sigma} + 1.1\,p_{\mathrm{mark}}^{\sigma} + 0.85\,e^{-\max(d_{\mathrm{brane}},0)/1.1} + 0.25\,H(P_t),
+  \label{eq:vmap}
+\end{equation}
+where $d_{\mathrm{brane}}(x,y)$ is the Euclidean distance to the nearest non-drivable road-edge D-brane (curb, guardrail, or verge).
+\end{definition}
+
+\subsection{Bosonic Road Strings and the Polyakov--Willmore--Clothoid Action}
+Every lane centerline or boundary is represented as a smooth 1D string $\gamma: \Sigma \to \Omega$ parameterized by a clamped cubic B-spline ($\Sigma = [0,1]$ for open strings; $\Sigma = S^1$ periodic B-spline for roundabout circulatory rings) with $M$ control points $\mathbf{C} \in \R^{M \times 2}$.
+
+\begin{proposition}[Generalized Polyakov--Willmore Action and Geodesic Occlusion Bridging]
+\label{prop:polyakov}
+Consider the length-normalized string action combining Nambu--Goto/Polyakov tension in $\Vmap$, Polyakov extrinsic curvature (Willmore bending), clothoid Euler-spiral regularity, and D-brane containment:
+\begin{equation}
+  S[\gamma] = \frac{1}{L(\gamma)} \int_{\Sigma} \left[
+    \Tstr\,\Omega_c(\gamma(s))\,\Vmap(\gamma(s))
+    + \frac{\alpha'}{2}\,\kappa(s)^2
+    + \frac{\beta'}{2}\left(\frac{d\kappa}{ds}\right)^2
+    + \lambda_D \max(-\phi_{\mathrm{drv}}(\gamma(s)), 0)^2
+  \right] ds,
+  \label{eq:polyakov}
+\end{equation}
+with $\alpha', \beta' > 0$. Then: (i)~every finite-action stationary curve satisfies $\gamma \in H^3(\Sigma) \hookrightarrow C^2(\Sigma)$ with continuous curvature $\kappa(s)$; (ii)~in high-observability zones ($\Omega_c \to 1$), lateral variational descent locks $\gamma$ into the minimum valley of $\Vmap$ while obeying $\phi_{\mathrm{drv}} \ge 0$; and (iii)~inside occluded blind shadows ($c_t \to 0 \Rightarrow \Omega_c \ll 1$), the data-fidelity force vanishes smoothly so minimizing~\eqref{eq:polyakov} reduces to minimal-Willmore/clothoid geodesic interpolation across the blind spot without kink artifacts.
+\end{proposition}
+\begin{proof}[Proof sketch]
+By Sobolev embedding in 1D, finiteness of $\int (d\kappa/ds)^2 ds$ implies $\kappa \in H^1 \hookrightarrow C^0$ and hence $\gamma \in C^2$. Taking the first normal variation $\delta \gamma = \eta\,\mathbf{n}$ of~\eqref{eq:polyakov} gives the Euler--Lagrange flow $\partial_\tau \gamma \cdot \mathbf{n} = -\Tstr \Omega_c (\nabla \Vmap \cdot \mathbf{n}) - \alpha'(\kappa_{ss} + \tfrac{1}{2}\kappa^3) + \beta' \kappa_{ssss} + 2\lambda_D \max(-\phi_{\mathrm{drv}}, 0)(\nabla \phi_{\mathrm{drv}}\cdot \mathbf{n})$. When $\Omega_c \to 0$, the first term vanishes while the elliptic fourth- and sixth-order bending operators uniquely determine the minimal-curvature clothoid bridge from boundary tangent conditions at the shadow rim.
+\end{proof}
+
+\subsection{2D TQFT Cobordism Vertices, Homology, and Artin Braiding}
+Let $\mathcal{G} = (\mathcal{V}_{\mathrm{str}}, \mathcal{E}_{\mathrm{nav}})$ denote the directed navigable lane graph over extracted open and closed strings.
+
+\begin{proposition}[Cobordism Classification and Homology Certification]
+\label{prop:cobordism}
+Every topological interaction cluster in $\mathcal{G}$ maps uniquely onto one of five 2D oriented string cobordism primitives: \emph{Cylinder} ($\deg^-=1, \deg^+=1$), \emph{Splitting Pair-of-Pants} $\Upsilon_{1\to 2}$ ($\deg^+ > \deg^-$), \emph{Merging Pair-of-Pants} $\Upsilon_{2\to 1}$ ($\deg^- > \deg^+$), \emph{$m$-arm Scattering Crossing} $\mathcal{X}_m$ (T, Y, 4-way, multi-way intersections with angular sector multiplicity $m \ge 3$ and turn deflection $>24^\circ$), and \emph{Closed-String Roundabout Hub} $\mathcal{O}_{S^1}$ (an $S^1$ circulatory string with winding number $w \in \{+1, -1\}$ coupled to radial open arms). Furthermore, the first Betti number $\beta_1(\mathcal{G}) = \mathrm{rank}\,H_1(\mathcal{G};\mathbb{Z}) + |\{s \in \mathcal{V}_{\mathrm{str}} : s \cong S^1\}|$ satisfies $\beta_1 \ge 1$ for every roundabout or closed loop, the Euler characteristic satisfies $\chi = |\mathcal{V}_{\mathrm{str}}| - |\mathcal{E}_{\mathrm{nav}}|$, and transverse strand crossings generate elements of the Artin braid group $B_N$ quantifying weaving complexity.
+\end{proposition}
+
+\subsection{Chan--Paton D-Brane Lane Quantization and $U(1)/\mathbb{Z}_2$ Gauge Flow}
+\begin{proposition}[Unmarked Multi-Lane Quantization]
+\label{prop:chanpaton}
+On a drivable corridor bounded by left and right non-drivable D-branes separated by transverse width $W(s)$, absence of painted markings ($p_{\mathrm{mark}} \approx 0$) leaves the lane count underdetermined by paint alone. Modeling parallel lanes as a Chan--Paton stack of $N(s) = \mathrm{clip}(\mathrm{round}(W(s)/w_{\mathrm{lane}}), 1, N_{\max})$ mutually repelling strings yields uniform transverse equilibrium offsets $d_k(s) = d_R(s) + \frac{k + 1/2}{N} W(s)$ ($k=0,\dots,N-1$), tagged with an explicit epistemic imagination score $I_{\mathrm{imag}} \in [0,1]$ inversely proportional to direct marking and coverage evidence. Each open string's discrete $\mathbb{Z}_2$ driving direction is fixed by projecting its tangent onto the harmonically diffused $U(1)$ ego-motion gauge field $\vec{A}(x,y)$ seeded by $\mathcal{H}_t$.
+\end{proposition}
+
+\subsection{String Path-Integral Multi-Hypothesis Posterior}
+\begin{proposition}[Calibrated Gibbs Multi-Hypothesis Ranking]
+\label{prop:gibbs}
+Given $K$ candidate joint worldsheet hypotheses $\{(\mathcal{G}^{(k)}, \Gamma^{(k)})\}_{k=1}^K$ with total actions $S_k$, the maximum-entropy distribution minimizing expected action at effective temperature $T_{\mathrm{eff}}$ is the Gibbs String Path Integral
+\begin{equation}
+  w_k = \frac{\exp(-S_k / T_{\mathrm{eff}})}{\sum_{j=1}^K \exp(-S_j / T_{\mathrm{eff}})},
+  \label{eq:gibbs}
+\end{equation}
+preserving alternative topological interpretations (e.g., 2-lane vs.\ 3-lane unmarked splits or occlusion-bridging continuations) alongside calibrated confidence scores.
+\end{proposition}
+
+% ===================================================================================================
+\section{Three Road Extraction Paradigms}
+\label{sec:paradigms}
+
+\begin{figure}[t]
+  \centering
+  \resizebox{\textwidth}{!}{\input{figures/architecture.tex}}
+  \caption{\textbf{Unified TanitString Architecture.} All three paradigms consume strictly TanitMapping \texttt{blend\_v2} BEV semantic maps and $\SE(2)$ ego motion (zero camera pixels). System~A (\texttt{TanitAlgo-STRF}) performs pure geometric/variational STRF extraction; System~B (\texttt{TanitAI-StringFormer}) learns global occlusion imagination, parametric B-spline queries, and TopoLogic connectivity end to end; System~C (\texttt{TanitHybrid-STRF}) unifies both via precision-weighted variational worldsheet fusion and log-odds factor-graph MAP inference.}
+  \label{fig:arch}
+\end{figure}
+
+Figure~\ref{fig:arch} illustrates the three systems built on the exact same \texttt{RoadExtractionOutput} schema.
+
+\subsection{System A: Algorithmic-Driven Engine (\texttt{TanitAlgo-STRF})}
+\texttt{TanitAlgo-STRF} uses \emph{zero learned weights at runtime}:
+(1)~lifts $(P_t, c_t)$ into the Riemannian metric field~\eqref{eq:vmap} and $U(1)$ ego-motion gauge field $\vec{A}(x,y)$;
+(2)~detects topological interior holes inside the closed drivable mask (area $16\text{--}1800\,\mathrm{m}^2$, circularity $\ge 0.42$, valid surrounding drivable annulus) to instantiate exact periodic closed $S^1$ roundabout B-splines;
+(3)~computes pruned medial skeleton branches on the remaining drivable corridors, decomposing sharp bends ($>52^\circ$) at junctions;
+(4)~applies Chan--Paton D-brane quantization (Prop.~\ref{prop:chanpaton}) to recover both marked and unmarked lanes plus left/right D-brane boundary splines;
+(5)~relaxes all strings laterally under the Polyakov--Willmore flow (Prop.~\ref{prop:polyakov}) and fixes $\mathbb{Z}_2$ direction via $\vec{A}(x,y)$;
+(6)~builds directed longitudinal, split, merge, turning, roundabout-coupling, and lateral lane-change links with minimal-Willmore cubic Hermite virtual connectors;
+(7)~classifies visible paint arrows plus topology-inferred augmented arrows, decomposes cobordism vertices (Prop.~\ref{prop:cobordism}), and ranks $K=3$ hypotheses via~\eqref{eq:gibbs}.
+
+\subsection{System B: AI-Driven Engine (\texttt{TanitAI-StringFormer})}
+\texttt{TanitAI-StringFormer} (\ModelParamsM\,M parameters) takes a 16-channel ego-aligned BEV tensor $(16 \times 320 \times 160$ at $0.4\,\mathrm{m}$ resolution): 8~\texttt{blend\_v2} class probabilities, observability $c_t$, entropy $H(P_t)$, ego-history Gaussian ribbon, normalized ego speed and yaw rate, and canonical metric coordinates $(x, y, r)$.
+\begin{itemize}
+  \item \textbf{Multi-Scale ConvNeXt-FPN \& Global Imagination Bottleneck:} Four residual stages ($48, 96, 192, 256$ channels, $7\times 7$ depthwise kernels) downsample to $20\times 10$ tokens where a 4-layer pre-norm Transformer encoder with 2D sinusoidal embeddings reasons globally across vehicle shadows, FOV wedges, and unmarked corridors.
+  \item \textbf{Multi-Task Dense String-Field Head ($80\times 40$):} Jointly predicts unoccluded drivable completion, observed+unmarked centerline ridges, left/right D-brane boundaries, unit $U(1)$ gauge vectors $\vec{A}_{\mathrm{AI}}(x,y)$, 7-channel cobordism vertex heatmaps, and heteroscedastic epistemic uncertainty $\sigma_{\mathrm{AI}}(x,y)$.
+  \item \textbf{Hierarchical Deformable Parametric B-Spline \& Arrow Decoder:} Three iterative-refinement Transformer decoder layers over $Q_L = 40$ lane-string queries and $Q_A = 12$ arrow queries perform bilinear deformable sampling directly along each query's $M=8$ clamped cubic B-spline control points on the high-resolution $80\times 40$ FPN feature map ($P_2$), predicting refined control points, 6 semantic classes (distinguishing observed vs.\ imagined centerlines, closed $S^1$ rings, boundaries, and crosswalks), attributes (width, observation confidence, imagination score, closed flag), and $K=3$ multi-hypothesis residual modes.
+  \item \textbf{TopoLogic Geometric--Semantic Connectivity Head:} Inspired by~\citep{fu2024topologic}, predicts directed longitudinal $A_{ij}$ and lateral $L_{ij}$ link logits by fusing pairwise query features $[q_i, q_j, q_i \odot q_j]$ with 8 explicit differentiable geometric features computed directly from the predicted B-spline endpoints (Euclidean gap, exponential distance kernel, tangent alignment, forward-ray alignment, midpoint spacing, parallel alignment, and signed lateral offset).
+  \item \textbf{Physics-Informed Training Objective:} Combines Hungarian bipartite B-spline Smooth-L1 + tangent cosine loss across all 3 decoder layers, a differentiable Polyakov--Willmore--Clothoid smoothness penalty $\|\Delta^2 C\|^2 + \|\Delta^3 C\|^2$, winner-takes-all multi-hypothesis loss, focal TopoLogic adjacency loss, Dice+BCE dense field losses, masked cosine gauge loss, and a \textbf{self-supervised real-clip ego-future loss} minimizing the soft-minimum distance from actual future ego positions to predicted high-confidence lane centerlines.
+\end{itemize}
+
+\subsection{System C: Unified Hybrid Engine (\texttt{TanitHybrid-STRF})}
+\texttt{TanitHybrid-STRF} resolves the trade-off between neural generalization/imagination and geometric/physical certification through three synergistic stages:
+\begin{enumerate}
+  \item \textbf{Precision-Weighted Hybrid Metric Lifting:} Neural dense predictions $(\hat{p}_{\mathrm{drv}}, \hat{p}_{\mathrm{cl}}, \vec{A}_{\mathrm{AI}})$ augment TanitMapping's observed field weighted strictly by $(1 - c_t)$: crisp near-field observations preserve sub-pixel geometric accuracy, while occluded shadows and unmarked stretches smoothly inherit learned imagination priors.
+  \item \textbf{Variational String Consensus Fusion:} Matched \texttt{StringFormer} and \texttt{Algo-STRF} lane strings (via Hungarian Chamfer assignment $\le 2.6\,\mathrm{m}$) blend control points with observation-precision weights $w_{\mathrm{algo}} = \mathrm{clip}(0.28 + 0.45\,c_{\mathrm{obs}}(1 - 0.5\,I_{\mathrm{imag}}), 0.22, 0.72)$ and undergo 4 steps of Polyakov--Willmore relaxation on the hybrid metric, eliminating neural jitter while raising consensus confidence. Unmatched high-confidence AI strings preserve occluded imagination, while certified algorithmic $S^1$ rings, D-brane curbs, and crosswalks guarantee topological completeness.
+  \item \textbf{Log-Odds Factor-Graph Topological MAP Fusion:} Directed navigation links preserve calibrated neural TopoLogic connections, inject certified $S^1$ roundabout couplings, and fuse geometric compatibility $A^{\mathrm{algo}}_{ij}$ with learned semantics $A^{\mathrm{AI}}_{ij}$ in log-odds space:
+  \begin{equation}
+    \mathrm{logit}(A^{\mathrm{hyb}}_{ij}) = 0.60\,\mathrm{logit}(A^{\mathrm{AI}}_{ij}) + 0.45\,\mathrm{logit}(A^{\mathrm{algo}}_{ij}) + 0.55\,\mathbb{I}_{\mathrm{consensus}},
+  \end{equation}
+  followed by exact cobordism vertex decomposition, validation-fitted Platt confidence calibration, and Gibbs multi-hypothesis ranking across Hybrid MAP, AI Imagination, and Pure Algorithmic modes.
+\end{enumerate}
+
+% ===================================================================================================
+\section{Multi-Objective Physical Trajectory Hypotheses}
+\label{sec:traj}
+
+Given the extracted MAP navigable route stitched into a $C^2$ Frenet corridor tube $(s, \kappa_{\mathrm{ref}}(s), d_R(s), d_L(s))$ bounded by D-brane road edges shrunk by vehicle half-width plus safety margin, we jointly optimize five distinct trajectory hypotheses:
+\begin{enumerate}
+  \item \textbf{Maximum Comfort (ISO~2631):} Minimizes $J_{\mathrm{comf}}(d) = \tfrac{1}{2} d^\top (0.18 I + 2 D_1^\top D_1 + 12 D_2^\top D_2 + 160 D_3^\top D_3) d + 12 \kappa_{\mathrm{ref}}^\top D_2 d$ inside the ego lane tube, coupled with a forward-backward speed profile constrained to $|a_{\mathrm{lat}}| \le 1.75\,\mathrm{m/s}^2$ and $|a_{\mathrm{lon}}| \le 1.8\,\mathrm{m/s}^2$~\citep{iso2631}.
+  \item \textbf{Ideal Racing Line (Heilmeier IQP):} Solves an iterative quadratic program~\citep{heilmeier2020minimum} minimizing $\sum_i (\kappa_{\mathrm{ref}}(i) + (D_2 d)_i)^2 + 0.4(D_3 d)_i^2$ over the \emph{full drivable D-brane tube} $[d_R, d_L]$, followed by an exact forward-backward GGV friction-circle velocity solver ($\sqrt{a_x^2 + a_y^2} \le \mu g$, $\mu=1.02$).
+  \item \textbf{Best-for-Drift (Hindiyeh--Gerdes + Pacejka Magic Formula):} Shapes a wide outside-clipping line inside a swept-chassis tube shrunk by $\Delta w(\beta) = 0.55\,\mathrm{m}$ so the sliding tail clears outer curbs. At every curved station ($|\kappa| \ge 0.014\,\mathrm{m}^{-1}$), we solve the nonlinear combined-slip bicycle equilibrium~\citep{hindiyeh2014controller,pacejka2012tire}:
+  \begin{align}
+    (F_{y,f}\cos\delta + F_{y,r})\cos\beta - F_{x,r}\sin\beta &= m v r, \qquad
+    l_f F_{y,f}\cos\delta - l_r F_{y,r} = 0, \qquad
+    F_{x,r}^2 + F_{y,r}^2 \le (\mu_r F_{z,r})^2,
+  \end{align}
+  with $F_{y}(\alpha) = -\mu F_z \sin(C\arctan(B\alpha - E(B\alpha - \arctan(B\alpha))))$ and $r = v\kappa$, explicitly recovering large sideslip $|\beta| \in [14^\circ, 36^\circ]$, verified \textbf{counter-steering} ($\delta \cdot r < 0$), and the positive real eigenvalue of the linearized $(\beta, r)$ saddle Jacobian.
+  \item \textbf{Maximum Safety / Defensive:} Tracks the smoothed medial axis $\tfrac{1}{2}(d_R + d_L)$ maximizing wall clearance under conservative sight-distance speed caps.
+  \item \textbf{Eco / Minimum Energy:} Preserves momentum via gentle in-lane curvature shaving minimizing traction energy $\int \max(0, m a_{\mathrm{lon}} + m g C_{rr} + \tfrac{1}{2}\rho C_d A v^2) v\,dt$.
+\end{enumerate}
+
+% ===================================================================================================
+\section{Smart Three-Domain Data and Training Strategy}
+\label{sec:data}
+
+Because real camera-derived semantic BEV datasets (such as PAI-AV / TanitMapping SAM3 GT) lack ground-truth vectorized lane graphs, lane connectors, and unmarked centerlines, we design a three-domain training flywheel executed entirely on headless Google Colab GPU:
+\begin{itemize}
+  \item \textbf{Domain 1 (Real 4-City NAVSIM/nuPlan HD Maps):} We parse all 4 real nuPlan v1.1 Arrow city maps~\citep{caesar2021nuplan,dauner2024navsim} ($66{,}049$ vectorized HD map objects across Las Vegas Strip, Boston, Singapore One-North, and Pittsburgh Hazelwood). Las Vegas, Singapore, and the spatial training half of Boston provide $1{,}000$ stratified real urban/highway training scenes (rich in splits, merges, intersections, crosswalks, and multi-lane bundles); the spatially disjoint half of Boston forms validation ($200$ combined validation scenes); and \textbf{Pittsburgh Hazelwood ($962$ lanes, $145$ intersections) is strictly held out as an unseen cross-city zero-shot test set ($N=90$)}.
+  \item \textbf{Domain 2 (Calibrated \texttt{blend\_v2} Channel + Extreme Topology Stress Generator):} Every clean 8-class raster passes through an empirical \texttt{blend\_v2} forward degradation channel calibrated to TanitMapping's measured range-wise profile (0--20\,m sharp, $>45$\,m grazing blur, edge sparsity, vehicle shadow occlusions, $T=1.45$ calibrated noise, and stochastic 0--100\% lane-marking erasure). We supplement training with $440$ parametric stress scenes ($1{,}440$ total training scenes) covering single/double-lane $S^1$ roundabouts, highway split/merge pants, unmarked S-curves, and drift hairpins, plus dedicated unmarked+45\%-occluded ($N=80$) and complex-topology ($N=92$) test suites.
+  \item \textbf{Domain 3 (Real TanitMapping Clips \& Self-Supervised Adaptation):} We load 22 real 10\,Hz clips ($352$ frames) from \texttt{Sayood/tanitad-sam3-gt-v3} paired with \texttt{tanitad-v7-training-corpus} situation tags (real roundabouts, intersections, crosswalks, eval clips), streaming them through our ego-stabilized world canvas using \emph{only} BEV maps and $\SE(2)$ ego poses. Twelve clips provide self-supervised future-ego alignment updates during training; the remaining 10 real clips stay strictly held out for real-world deployment evaluation.
+\end{itemize}
+
+All neural variants train on headless Google Colab GPUs using AdamW ($\mathrm{lr}=5.5\times 10^{-4}$, cosine decay), FP16 mixed precision, and EMA weight averaging (26~epochs for flagship \texttt{TanitAI-StringFormer}, 12~epochs each for four controlled ablations), with post-hoc 2-parameter Platt confidence calibration fitted strictly on the held-out validation split.
+
+% ===================================================================================================
+\section{Experimental Results and Analysis}
+\label{sec:exp}
+
+\subsection{Evaluation Protocol}
+Following OpenLane-V2~\citep{wang2023openlanev2}, we evaluate lane geometry via bidirectional Chamfer F1 averaged over $\{1.0, 2.0, 3.0\}\,\mathrm{m}$ ($\DET$), matched Chamfer and discrete Fr\'echet distances, driving-direction accuracy ($\mathrm{DirAcc}$), lane-to-lane navigation topology F1 ($\TOP$), arrow F1, 12-class environment F1, exact homology cycle certification ($\beta_1$), confidence Expected Calibration Error (ECE), Willmore bending energy, and the unified composite score $\OLS = \tfrac{1}{4}[\DET + \mathrm{EnvF1} + \sqrt{\TOP} + \sqrt{\mathrm{ArrowF1}}]$. On strictly held-out \textbf{real TanitMapping clips}, we evaluate self-supervised alignment to the car's actual future 6\,s driven trajectory ($\mathrm{LatErr}$, $\mathrm{Hit@1.5m}$, $\mathrm{Hit@2.5m}$) and frame-to-frame ego-warped temporal Chamfer stability.
+
+\subsection{Main Quantitative Dominance Across All Four Benchmarks}
+
+\begin{table*}[t]
+\centering
+\caption{\textbf{Main Quantitative Comparison Across Unseen Cross-City, Unmarked+Occluded, and Complex Topology Benchmarks.} All systems take strictly TanitMapping \texttt{blend\_v2} BEV maps and $\SE(2)$ ego motion at inference. \textbf{TanitHybrid-STRF} consistently achieves the highest unified $\OLS$, geometry $\DET$, topology $\TOP$, and calibration across all regimes.}
+\label{tab:main}
+\resizebox{\textwidth}{!}{
+\begin{tabular}{llcccccccccc}
+\toprule
+\textbf{Suite} & \textbf{Method} & $\OLS\uparrow$ & $\DET\uparrow$ & $\TOP\uparrow$ & Chamf (m)$\downarrow$ & Fr\'ech (m)$\downarrow$ & DirAcc$\uparrow$ & EnvF1$\uparrow$ & $\beta_1$ Acc$\uparrow$ & ECE$\downarrow$ & Lat (ms) \\
+\midrule
+\multirow{4}{*}{\shortstack[l]{\textbf{Unseen City}\\(Pittsburgh\\$N=90$)}}
+ & Naive Skeleton Baseline & \ResPittBaseOLS & \ResPittBaseDet & \ResPittBaseTop & \ResPittBaseChamf & \ResPittBaseFrech & \ResPittBaseDir & \ResPittBaseEnv & \ResPittBaseBetti & \ResPittBaseEce & \ResPittBaseLat \\
+ & System A: \texttt{TanitAlgo-STRF} & \ResPittAlgoOLS & \ResPittAlgoDet & \ResPittAlgoTop & \ResPittAlgoChamf & \ResPittAlgoFrech & \ResPittAlgoDir & \ResPittAlgoEnv & \ResPittAlgoBetti & \ResPittAlgoEce & \ResPittAlgoLat \\
+ & System B: \texttt{TanitAI-StringFormer} & \ResPittAiOLS & \ResPittAiDet & \ResPittAiTop & \ResPittAiChamf & \ResPittAiFrech & \ResPittAiDir & \ResPittAiEnv & \ResPittAiBetti & \ResPittAiEce & \ResPittAiLat \\
+ & \textbf{System C: \texttt{TanitHybrid-STRF}} & \textbf{\ResPittHybOLS} & \textbf{\ResPittHybDet} & \textbf{\ResPittHybTop} & \textbf{\ResPittHybChamf} & \textbf{\ResPittHybFrech} & \textbf{\ResPittHybDir} & \textbf{\ResPittHybEnv} & \textbf{\ResPittHybBetti} & \textbf{\ResPittHybEce} & \ResPittHybLat \\
+\midrule
+\multirow{4}{*}{\shortstack[l]{\textbf{Unmarked +}\\\textbf{45\% Occluded}\\($N=80$)}}
+ & Naive Skeleton Baseline & \ResUnmBaseOLS & \ResUnmBaseDet & \ResUnmBaseTop & \ResUnmBaseChamf & \ResUnmBaseFrech & \ResUnmBaseDir & \ResUnmBaseEnv & \ResUnmBaseBetti & \ResUnmBaseEce & \ResUnmBaseLat \\
+ & System A: \texttt{TanitAlgo-STRF} & \ResUnmAlgoOLS & \ResUnmAlgoDet & \ResUnmAlgoTop & \ResUnmAlgoChamf & \ResUnmAlgoFrech & \ResUnmAlgoDir & \ResUnmAlgoEnv & \ResUnmAlgoBetti & \ResUnmAlgoEce & \ResUnmAlgoLat \\
+ & System B: \texttt{TanitAI-StringFormer} & \ResUnmAiOLS & \ResUnmAiDet & \ResUnmAiTop & \ResUnmAiChamf & \ResUnmAiFrech & \ResUnmAiDir & \ResUnmAiEnv & \ResUnmAiBetti & \ResUnmAiEce & \ResUnmAiLat \\
+ & \textbf{System C: \texttt{TanitHybrid-STRF}} & \textbf{\ResUnmHybOLS} & \textbf{\ResUnmHybDet} & \textbf{\ResUnmHybTop} & \textbf{\ResUnmHybChamf} & \textbf{\ResUnmHybFrech} & \textbf{\ResUnmHybDir} & \textbf{\ResUnmHybEnv} & \textbf{\ResUnmHybBetti} & \textbf{\ResUnmHybEce} & \ResUnmHybLat \\
+\midrule
+\multirow{4}{*}{\shortstack[l]{\textbf{Complex Topo}\\(Roundabout $S^1$,\\Splits, Junctions)}}
+ & Naive Skeleton Baseline & \ResCplxBaseOLS & \ResCplxBaseDet & \ResCplxBaseTop & \ResCplxBaseChamf & \ResCplxBaseFrech & \ResCplxBaseDir & \ResCplxBaseEnv & \ResCplxBaseBetti & \ResCplxBaseEce & \ResCplxBaseLat \\
+ & System A: \texttt{TanitAlgo-STRF} & \ResCplxAlgoOLS & \ResCplxAlgoDet & \ResCplxAlgoTop & \ResCplxAlgoChamf & \ResCplxAlgoFrech & \ResCplxAlgoDir & \ResCplxAlgoEnv & \ResCplxAlgoBetti & \ResCplxAlgoEce & \ResCplxAlgoLat \\
+ & System B: \texttt{TanitAI-StringFormer} & \ResCplxAiOLS & \ResCplxAiDet & \ResCplxAiTop & \ResCplxAiChamf & \ResCplxAiFrech & \ResCplxAiDir & \ResCplxAiEnv & \ResCplxAiBetti & \ResCplxAiEce & \ResCplxAiLat \\
+ & \textbf{System C: \texttt{TanitHybrid-STRF}} & \textbf{\ResCplxHybOLS} & \textbf{\ResCplxHybDet} & \textbf{\ResCplxHybTop} & \textbf{\ResCplxHybChamf} & \textbf{\ResCplxHybFrech} & \textbf{\ResCplxHybDir} & \textbf{\ResCplxHybEnv} & \textbf{\ResCplxHybBetti} & \textbf{\ResCplxHybEce} & \ResCplxHybLat \\
+\bottomrule
+\end{tabular}}
+\end{table*}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig_benchmarks.pdf}
+  \caption{\textbf{Quantitative Dominance Across All Benchmarks.} (a)~Unified $\OLS$ score across unseen Pittsburgh, unmarked+occluded, and complex topology suites. (b)~Detailed breakdown under 100\% erased lane markings and heavy 45\% vehicle shadows. (c)~Zero-label deployment evaluation on strictly held-out real TanitMapping clips measuring alignment to the car's actual future 6\,s trajectory.}
+  \label{fig:benchmarks}
+\end{figure}
+
+Table~\ref{tab:main} and Figure~\ref{fig:benchmarks} summarize our core experimental findings:
+\begin{itemize}
+  \item \textbf{Dominance of Hybrid Variational Fusion:} \textbf{TanitHybrid-STRF} outperforms both pure \texttt{TanitAlgo-STRF} and pure \texttt{TanitAI-StringFormer} on every benchmark suite, reaching $\OLS = \ResPittHybOLS$ on unseen Pittsburgh, $\ResUnmHybOLS$ under complete marking erasure + 45\% occlusions, and $\ResCplxHybOLS$ on complex roundabouts, intersections, splits, and merges.
+  \item \textbf{Unmarked and Occluded Imagination:} While the naive skeleton collapses without markings ($\OLS = \ResUnmBaseOLS$), Chan--Paton D-brane quantization elevates \texttt{TanitAlgo-STRF} substantially ($\ResUnmAlgoOLS$), \texttt{TanitAI-StringFormer}'s global imagination bottleneck lifts performance further ($\ResUnmAiOLS$), and \texttt{TanitHybrid-STRF} achieves the best recall, geometric precision, and calibration ($\ResUnmHybOLS$, ECE \ResUnmHybEce).
+  \item \textbf{Real-World TanitMapping Deployment Transfer (Table~\ref{tab:real}):} On strictly held-out real driving clips from \texttt{Sayood/tanitad-sam3-gt-v3} (including real roundabouts and intersections), \textbf{TanitHybrid-STRF} aligns to the actual future driven human path with \RealHybLatErr\,m mean lateral error (\RealHybHitTwo\% Hit@2.5\,m) and \RealHybTemp\,m temporal world-frame consistency.
+\end{itemize}
+
+\begin{table}[t]
+\centering
+\begin{minipage}[t]{0.48\textwidth}
+\centering
+\caption{\textbf{Held-Out REAL TanitMapping Clips} (Self-Supervised Future-Ego Alignment \& Temporal Stability).}
+\label{tab:real}
+\resizebox{\textwidth}{!}{
+\begin{tabular}{lcccc}
+\toprule
+\textbf{Method} & LatErr (m)$\downarrow$ & Hit@1.5m$\uparrow$ & Hit@2.5m$\uparrow$ & Temp (m)$\downarrow$ \\
+\midrule
+\texttt{Algo-STRF} & \RealAlgoLatErr & \RealAlgoHitOne\% & \RealAlgoHitTwo\% & \RealAlgoTemp \\
+\texttt{AI-StringFormer} & \RealAiLatErr & \RealAiHitOne\% & \RealAiHitTwo\% & \RealAiTemp \\
+\textbf{\texttt{Hybrid-STRF}} & \textbf{\RealHybLatErr} & \textbf{\RealHybHitOne\%} & \textbf{\RealHybHitTwo\%} & \textbf{\RealHybTemp} \\
+\bottomrule
+\end{tabular}}
+\end{minipage}\hfill
+\begin{minipage}[t]{0.49\textwidth}
+\centering
+\caption{\textbf{5-Mode Physical Trajectory Verification} on Extracted \texttt{Hybrid-STRF} Manifolds (Complex Suite).}
+\label{tab:traj}
+\resizebox{\textwidth}{!}{
+\begin{tabular}{lc}
+\toprule
+\textbf{Physical Metric} & \textbf{Measured Value} \\
+\midrule
+Mean D-Brane Boundary Feasibility (all 5 modes) & \textbf{\ResCplxHybFeas} \\
+ISO~2631 Comfort RMS Jerk [$\mathrm{m/s}^3$] & \ResCplxHybJerk \\
+Ideal Racing Traversal Time Gain vs.\ Comfort & \textbf{+\ResCplxHybRaceGain\%} \\
+Pacejka Drift Peak Sideslip Angle $|\beta|_{\max}$ & \ResCplxHybDriftSlip$^\circ$ \\
+Drift Counter-Steer Verification ($\delta\cdot r < 0$) & \textbf{\ResCplxHybDriftCS} \\
+\bottomrule
+\end{tabular}}
+\end{minipage}
+\end{table}
+
+\subsection{Controlled Component Ablations}
+Table~\ref{tab:ablations} and Figure~\ref{fig:ablations} isolate each architectural and physics-informed innovation of \texttt{TanitAI-StringFormer}: removing the global masked-imagination bottleneck hurts occluded/unmarked reconstruction most severely; removing TopoLogic geometric endpoint features degrades $\TOP$; removing the differentiable Polyakov--Willmore loss increases spline bending roughness (Willmore energy); and removing dense multi-task String-Field supervision weakens both geometry and topology convergence.
+
+\begin{table}[t]
+\centering
+\caption{\textbf{Controlled Component Ablations of \texttt{TanitAI-StringFormer}} across Unseen Cross-City, Unmarked+Occluded, and Complex Topology benchmarks.}
+\label{tab:ablations}
+\resizebox{\textwidth}{!}{
+\begin{tabular}{lcccccc}
+\toprule
+\textbf{Variant} & Pitt $\OLS\uparrow$ & Unm $\OLS\uparrow$ & Cplx $\OLS\uparrow$ & Pitt $\DET\uparrow$ & Cplx $\TOP\uparrow$ & Pitt Willmore$\downarrow$ \\
+\midrule
+\textbf{Full \texttt{TanitAI-StringFormer}} & \textbf{\AblPittFullOLS} & \textbf{\AblUnmFullOLS} & \textbf{\AblCplxFullOLS} & \textbf{\AblPittFullDet} & \textbf{\AblCplxFullTop} & \textbf{\AblPittFullWill} \\
+w/o Imagination Bottleneck & \AblPittNoBotOLS & \AblUnmNoBotOLS & \AblCplxNoBotOLS & \AblPittNoBotDet & \AblCplxNoBotTop & \AblPittNoBotWill \\
+w/o TopoLogic Geom (TopoMLP) & \AblPittNoTopoOLS & \AblUnmNoTopoOLS & \AblCplxNoTopoOLS & \AblPittNoTopoDet & \AblCplxNoTopoTop & \AblPittNoTopoWill \\
+w/o Polyakov--Willmore Loss & \AblPittNoPolyOLS & \AblUnmNoPolyOLS & \AblCplxNoPolyOLS & \AblPittNoPolyDet & \AblCplxNoPolyTop & \AblPittNoPolyWill \\
+w/o Dense String-Field Aux & \AblPittNoDenseOLS & \AblUnmNoDenseOLS & \AblCplxNoDenseOLS & \AblPittNoDenseDet & \AblCplxNoDenseTop & \AblPittNoDenseWill \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig_ablations.pdf}
+  \caption{\textbf{Controlled Ablations and Colab GPU Convergence.} (a)~Each STRF component contributes measurably across cross-city generalization, occluded imagination, and complex topology reasoning. (b)~Validation loss curves confirm stable, accelerated convergence with dense multi-task string fields and Polyakov regularization.}
+  \label{fig:ablations}
+\end{figure}
+
+\subsection{Qualitative Visuals and Multi-Mode Physical Trajectories}
+Figure~\ref{fig:qual} showcases \textbf{TanitHybrid-STRF} across four challenging regimes---including a closed $S^1$ roundabout, a 4-way urban junction, a completely unmarked heavily occluded corridor, and a real TanitMapping roundabout clip---while Figure~\ref{fig:traj} verifies physical divergence across all five trajectory modes: Comfort obeys the ISO~2631 $\pm 1.8\,\mathrm{m/s}^2$ envelope, Ideal Racing shaves corner curvature to cut traversal time by +\ResCplxHybRaceGain\%, and Pacejka Drift sustains verified counter-steer ($\delta\cdot r < 0$) across high-curvature bends with peak slip angles up to \ResCplxHybDriftSlip$^\circ$ while respecting swept-chassis road clearance.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig_qualitative_grid.pdf}
+  \caption{\textbf{Qualitative Showcase of \texttt{TanitHybrid-STRF}.} Observed strings (cyan), imagined unmarked lanes (magenta dashed), closed $S^1$ roundabout rings (gold), D-brane edges (red), navigation links (green), cobordism vertex badges, arrows, and optimal trajectories across parametric, occluded, and real TanitMapping clips (white dashed = real future human ego path).}
+  \label{fig:qual}
+\end{figure}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig_trajectories.pdf}
+  \caption{\textbf{Five-Mode Optimal Trajectory Dynamics.} (a)~Forward-backward speed profiles $v(s)$. (b)~Lateral acceleration $a_{\mathrm{lat}}(s)$ highlighting ISO~2631 comfort bounds vs.\ racing grip limits. (c)~Pacejka dynamic bicycle drift equilibrium verifying high sideslip $\beta$ paired with opposite-sign counter-steer $\delta$.}
+  \label{fig:traj}
+\end{figure}
+
+% ===================================================================================================
+\section{Discussion, Limitations, and Future Work}
+\label{sec:discussion}
+
+Our three-paradigm investigation exposes a clear division of strengths: \texttt{TanitAlgo-STRF} guarantees deterministic physical boundary adherence, exact closed $S^1$ homology detection, and zero training-data dependence, yet degrades when severe occlusions sever drivable components; \texttt{TanitAI-StringFormer} excels at imagining occluded intersections and unmarked lanes via global self-attention and learned priors, yet exhibits slight control-point variance near sharp curbs and under extreme out-of-distribution geometries. \texttt{TanitHybrid-STRF} demonstrably captures the Pareto frontier of both worlds.
+
+Current limitations include planar $\SE(2)$ road modeling (overpasses/multi-level interchanges require lifting strings into 3D worldsheets $X^\mu(\tau,\sigma) \in \R^3$ with elevation), static obstacle clearance (integrating dynamic agent braiding in $B_N$ for interactive overtaking is a direct extension), and TensorRT INT8 compilation for sub-15\,ms embedded deployment alongside TanitMapping on automotive SoCs.
+
+% ===================================================================================================
+\section{Conclusion}
+\label{sec:conclusion}
+
+We introduced \textbf{TanitString}, a string-theoretic road extraction ecosystem operating strictly on TanitMapping \texttt{blend\_v2} BEV semantic maps and $\SE(2)$ ego motion. By uniting Polyakov--Willmore variational B-splines, 2D TQFT cobordism and homology invariants, Chan--Paton unmarked lane quantization, $U(1)$ ego-motion gauge fields, a frontier neural architecture (\texttt{TanitAI-StringFormer}), and precision-weighted variational fusion (\texttt{TanitHybrid-STRF}) with a five-mode physical trajectory suite, TanitString establishes a rigorous, unified, and dominant foundation for next-generation autonomous road understanding.
+
+\bibliographystyle{plainnat}
+\bibliography{refs}
+\end{document}

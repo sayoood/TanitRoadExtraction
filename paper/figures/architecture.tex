@@ -1,0 +1,35 @@
+\begin{tikzpicture}[
+  font=\sffamily\scriptsize,
+  node distance=0.45cm and 0.55cm,
+  blk/.style={draw=blue!55!black, fill=blue!6, rounded corners=3pt, minimum height=0.95cm, align=center, inner sep=4pt, thick},
+  aiblk/.style={draw=violet!65!black, fill=violet!7, rounded corners=3pt, minimum height=0.95cm, align=center, inner sep=4pt, thick},
+  hybblk/.style={draw=teal!65!black, fill=teal!9, rounded corners=3pt, minimum height=1.1cm, align=center, inner sep=5pt, very thick},
+  outblk/.style={draw=orange!70!black, fill=orange!8, rounded corners=3pt, minimum height=0.95cm, align=center, inner sep=4pt, thick},
+  arr/.style={-{Stealth[length=2.2mm]}, thick, draw=black!75}
+]
+% Input node
+\node[blk, fill=gray!12, draw=black!70, text width=2.4cm] (in) {\textbf{Inference Input}\\TanitMap \texttt{blend\_v2}\\(8-cls BEV + cov)\\+ Ego Motion $\mathrm{SE}(2)$\\(\emph{Zero Cameras})};
+
+% Top branch: System A Algorithmic
+\node[blk, above right=0.55cm and 0.75cm of in, text width=3.1cm] (algo1) {\textbf{System A: TanitAlgo-STRF}\\Riemannian Metric $G_{\mu\nu}$\\$S^1$ Hole Cycle + Skeleton\\Chan--Paton Quantization};
+\node[blk, right=0.55cm of algo1, text width=2.6cm] (algo2) {Polyakov--Willmore\\B-Spline Relaxation\\$U(1)$ Gauge Field\\Cobordism Graph};
+
+% Bottom branch: System B AI-Driven
+\node[aiblk, below right=0.55cm and 0.75cm of in, text width=3.1cm] (ai1) {\textbf{System B: StringFormer}\\ConvNeXt-FPN (16 ch)\\Global Imagination\\Transformer Bottleneck};
+\node[aiblk, right=0.55cm of ai1, text width=2.6cm] (ai2) {40 B-Spline + 12 Arrow\\Iterative Queries\\TopoLogic Geom+Sem\\Dense String Fields};
+
+% Right merge: System C Hybrid
+\node[hybblk, right=0.85cm of $(algo2.east)!0.5!(ai2.east)$, text width=2.85cm] (hyb) {\textbf{System C: Hybrid-STRF}\\Precision-Weighted\\Variational Worldsheet\\+ Log-Odds Factor Graph\\Gibbs Path Integral ($K=3$)};
+
+% Far right output
+\node[outblk, right=0.65cm of hyb, text width=2.65cm] (out) {\textbf{Certified Outputs}\\Smooth $C^2$ Strings + Conf\\Topology ($\beta_0,\beta_1,\chi,B_N$)\\Arrows \& Env Types\\5-Mode Trajectories\\(Comfort/Race/Drift)};
+
+\draw[arr] (in.east) -- ++(0.3,0) |- (algo1.west);
+\draw[arr] (in.east) -- ++(0.3,0) |- (ai1.west);
+\draw[arr] (algo1) -- (algo2);
+\draw[arr] (ai1) -- (ai2);
+\draw[arr] (algo2.east) -- ++(0.3,0) |- (hyb.west);
+\draw[arr] (ai2.east) -- ++(0.3,0) |- (hyb.west);
+\draw[arr, dashed, violet!70!black] (ai2.north) -- node[right, font=\tiny\sffamily] {Imagination Fields} (algo2.south);
+\draw[arr] (hyb) -- (out);
+\end{tikzpicture}
