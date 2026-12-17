@@ -54,7 +54,14 @@ from tanitroad.ai.model import StringFormerConfig, TanitStringFormer
 from tanitroad.schema import StringKind
 from tanitroad.tanit_bridge.blend_v2_adapter import EgoStabilizedTanitBuffer
 from tanitroad.tanit_bridge.grid import CANONICAL_GRID, RoadGrid
-from tanitroad.temporal_tracker import CleanCrosswalk, DISPLAY_GRID_02, TemporalFrameResult, TemporalHybridRoadExtractor
+from tanitroad.temporal_tracker import (
+    CleanCrosswalk,
+    CleanNode,
+    DISPLAY_GRID_02,
+    DirectionalLane,
+    TemporalFrameResult,
+    TemporalHybridRoadExtractor,
+)
 
 TANIT_BLEND_V2_GRID = RoadGrid(res=0.2, x_min=0.0, x_max=100.0, y_half=30.0)
 
@@ -71,6 +78,7 @@ SKY = (92, 184, 255)
 MAG = (255, 110, 247)
 GOLD = (255, 204, 77)
 AMBER = (245, 166, 35)
+ORANGE = (255, 138, 71)   # Distinct Opposite / Oncoming Traffic Direction!
 GREEN = (74, 242, 161)
 RED = (255, 78, 92)
 BLUE = (74, 144, 255)
@@ -226,10 +234,10 @@ def _draw_chevrons(img: np.ndarray, pts: np.ndarray, col, step_px: int = 85, siz
 
 
 def render_clean_vector_hd_panel(res: TemporalFrameResult, pw: int, ph: int) -> tuple[np.ndarray, list[tuple]]:
-    """Render Panel 3: Minimalist, crystal-clear Waymo/Tesla vector HD map pixel-aligned with Panel 2!"""
+    """Render Panel 3: True Graph-Topological HD Vector Map with Split/Merge Nodes, Nav Links & Multi-Direction Flows!"""
     panel = np.full((ph, pw, 3), (13, 18, 28), dtype=np.uint8)
 
-    # 1. Clean Smooth Drivable Asphalt Polygon (subtle dark slate fill — ZERO muddy raster noise!)
+    # 1. Clean Smooth Multi-Carriageway Drivable Asphalt Polygon (Ego + Oncoming + Branches!)
     drv_u8 = (res.drivable_mask_02.astype(np.uint8) * 255)[::-1, ::-1]
     drv_rs = cv2.resize(drv_u8, (pw, ph), interpolation=cv2.INTER_LINEAR) > 127
     panel[drv_rs] = (28, 42, 66)
@@ -237,9 +245,10 @@ def render_clean_vector_hd_panel(res: TemporalFrameResult, pw: int, ph: int) -> 
     ticks = draw_car_and_ticks(panel, pw, ph, dark_ticks=True)
     labels: list[tuple] = list(ticks)
 
-    # 2. Subtle Ego-Lane Translucent Band (highlights the car's active navigable lane immediately!)
-    if res.h0_lanes and 0 <= res.ego_lane_idx < len(res.h0_lanes):
-        ego_st = res.h0_lanes[res.ego_lane_idx]
+    # 2. Subtle Ego-Lane Translucent Band
+    ego_dl = next((d for d in res.lanes if d.direction_class == "ego"), None)
+    if ego_dl is not None:
+        ego_st = ego_dl.string
         half_w = min(max(ego_st.width * 0.46, 1.35), 1.85)
         pts = ego_st.samples
         tang = np.gradient(pts, axis=0)
@@ -252,7 +261,7 @@ def render_clean_vector_hd_panel(res: TemporalFrameResult, pw: int, ph: int) -> 
         cv2.fillPoly(band, [poly], (18, 72, 104))
         cv2.addWeighted(band, 0.45, panel, 0.55, 0.0, panel)
 
-    # 3. Real Zebra Crosswalks (crisp white stripes!)
+    # 3. Real Zebra Crosswalks
     for cw in res.crosswalks:
         u_dir = np.array([math.cos(cw.angle_rad), math.sin(cw.angle_rad)], dtype=np.float32)
         v_dir = np.array([-u_dir[1], u_dir[0]], dtype=np.float32)
@@ -271,73 +280,97 @@ def render_clean_vector_hd_panel(res: TemporalFrameResult, pw: int, ph: int) -> 
     # 4. Crisp Observed Dashed White Lane Dividers
     for div_xy in res.lane_dividers_xy:
         d_px = xy_to_bev_px(div_xy, pw, ph)
-        _draw_dashed_polyline(panel, d_px, (186, 198, 218), thickness=2, dash_px=14, gap_px=14)
+        _draw_dashed_polyline(panel, d_px, (186, 198, 218), thickness=2, dash_px=12, gap_px=12)
 
-    # 5. Subtle Runner-Up Hypothesis (`H1` Alternative Lane-Count / Far-Field Continuation) — ONLY in far-field x >= 26 m!
+    # 5. Subtle Runner-Up Hypothesis (`H1`) ONLY in far-field x >= 32 m where diverging
     if res.h1_alt_lanes:
         alt_layer = panel.copy()
-        tag_pt = None
         for st in res.h1_alt_lanes:
-            far = st.samples[st.samples[:, 0] >= 26.0]
+            far = st.samples[st.samples[:, 0] >= 32.0]
             if len(far) < 3:
                 continue
             f_px = xy_to_bev_px(far, pw, ph)
-            _draw_dashed_polyline(alt_layer, f_px, AMBER, thickness=2, dash_px=9, gap_px=9)
-            if tag_pt is None:
-                tag_pt = f_px[len(f_px) // 2]
-        cv2.addWeighted(alt_layer, 0.50, panel, 0.50, 0.0, panel)
-        if tag_pt is not None and 30 < tag_pt[0] < pw - 60 and 30 < tag_pt[1] < ph - 30:
-            bx, by = int(np.clip(tag_pt[0] + 10, 8, pw - 96)), int(np.clip(tag_pt[1] - 10, 8, ph - 24))
-            _box(panel, bx, by, 88, 18, (22, 18, 12), AMBER, 1)
-            w1_pct = int(round(res.hyp_labels[1][1] * 100)) if len(res.hyp_labels) > 1 else 24
-            labels.append((bx + 44, by + 9, f"H1 Alt ({w1_pct}%)", 10, AMBER, True, "mm"))
+            _draw_dashed_polyline(alt_layer, f_px, AMBER, thickness=2, dash_px=8, gap_px=9)
+        cv2.addWeighted(alt_layer, 0.42, panel, 0.58, 0.0, panel)
 
-    # 6. Exact Left & Right Red D-Brane Outer Road Boundaries
-    for b_st in (res.left_boundary, res.right_boundary):
-        if b_st is not None and len(b_st.samples) >= 2:
-            b_px = np.round(xy_to_bev_px(b_st.samples, pw, ph)).astype(np.int32)
-            cv2.polylines(panel, [b_px], False, RED, 3, cv2.LINE_AA)
+    # 6. Exact Branch-Hugging Red D-Brane Outer Road Boundaries (never crossing medians!)
+    for b_xy in res.boundaries_xy:
+        if len(b_xy) >= 2:
+            b_px = np.round(xy_to_bev_px(b_xy, pw, ph)).astype(np.int32)
+            cv2.polylines(panel, [b_px], False, RED, 2, cv2.LINE_AA)
 
-    # 7. Certified Closed S1 Roundabout Ring (warm gold glow — only when multi-frame confirmed!)
+    # 7. Smooth Emerald Navigation Connector Links Across Splits / Merges / Intersections!
+    for lk in res.nav_links:
+        if lk.connector_points is not None and len(lk.connector_points) >= 2:
+            c_px = np.round(xy_to_bev_px(lk.connector_points, pw, ph)).astype(np.int32)
+            cv2.polylines(panel, [c_px], False, GREEN, 3, cv2.LINE_AA)
+
+    # 8. Strictly Certified Closed S1 Roundabout Rings (warm gold glow — ZERO false positives!)
     for ring in res.s1_rings:
         r_px = np.round(xy_to_bev_px(ring.samples, pw, ph)).astype(np.int32)
         glow = panel.copy()
         cv2.polylines(glow, [r_px], True, GOLD, 10, cv2.LINE_AA)
         cv2.addWeighted(glow, 0.35, panel, 0.65, 0.0, panel)
         cv2.polylines(panel, [r_px], True, GOLD, 3, cv2.LINE_AA)
-        c_xy = ring.samples.mean(axis=0)
-        c_px = xy_to_bev_px(c_xy, pw, ph).astype(int)
-        _box(panel, int(c_px[0] - 58), int(c_px[1] - 11), 116, 22, (24, 20, 10), GOLD, 1)
-        labels.append((int(c_px[0]), int(c_px[1]), "S1 ROUNDABOUT", 10, GOLD, True, "mm"))
 
-    # 8. Clean Non-Crossing Parallel H0 MAP Lane Centerlines + Direction Chevrons!
+    # 9. Multi-Directional H0 Lanes: Ego (Cyan), Same-Dir/Branch (Sky), ONCOMING (Orange + Down Chevrons!), Imagined (Magenta Dashed)
     glow_l = panel.copy()
-    for idx, st in enumerate(res.h0_lanes):
+    for dl in res.lanes:
+        st = dl.string
         l_px = xy_to_bev_px(st.samples, pw, ph)
         l_int = np.round(l_px).astype(np.int32)
-        is_ego = (idx == res.ego_lane_idx)
-        is_imag = (st.kind == StringKind.CENTERLINE_IMAGINED) or (st.imagination_score > 0.55)
-        if is_imag:
-            _draw_dashed_polyline(panel, l_px, MAG, thickness=3 if is_ego else 2, dash_px=12, gap_px=8)
-            _draw_chevrons(panel, l_px, (255, 195, 250), step_px=95, size_px=5)
+        if dl.direction_class == "oncoming":
+            # Distinct OPPOSITE DRIVING DIRECTION in vivid Coral-Orange + crisp chevrons pointing along oncoming flow!
+            if dl.is_imagined:
+                _draw_dashed_polyline(panel, l_px, ORANGE, thickness=2, dash_px=11, gap_px=8)
+            else:
+                cv2.polylines(glow_l, [l_int], False, ORANGE, 6, cv2.LINE_AA)
+                cv2.polylines(panel, [l_int], False, ORANGE, 2, cv2.LINE_AA)
+            _draw_chevrons(panel, l_px, (255, 222, 196), step_px=75, size_px=6)
+        elif dl.direction_class == "ego":
+            cv2.polylines(glow_l, [l_int], False, CYAN, 8, cv2.LINE_AA)
+            cv2.polylines(panel, [l_int], False, CYAN, 3, cv2.LINE_AA)
+            _draw_chevrons(panel, l_px, (238, 252, 255), step_px=82, size_px=6)
+        elif dl.is_imagined:
+            _draw_dashed_polyline(panel, l_px, MAG, thickness=2, dash_px=11, gap_px=8)
+            _draw_chevrons(panel, l_px, (255, 200, 250), step_px=85, size_px=5)
         else:
-            col = CYAN if is_ego else SKY
-            cv2.polylines(glow_l, [l_int], False, col, 8 if is_ego else 5, cv2.LINE_AA)
-            cv2.polylines(panel, [l_int], False, col, 3 if is_ego else 2, cv2.LINE_AA)
-            _draw_chevrons(panel, l_px, (235, 250, 255) if is_ego else (180, 224, 255), step_px=90, size_px=6 if is_ego else 5)
+            col = SKY if dl.direction_class == "same" else (112, 228, 210)
+            cv2.polylines(glow_l, [l_int], False, col, 5, cv2.LINE_AA)
+            cv2.polylines(panel, [l_int], False, col, 2, cv2.LINE_AA)
+            _draw_chevrons(panel, l_px, (190, 232, 255), step_px=82, size_px=5)
     cv2.addWeighted(glow_l, 0.28, panel, 0.72, 0.0, panel)
 
-    # 9. Real Working Optimal Trajectories on Ego Corridor (Comfort mint-green + Ideal Racing coral-red)
+    # 10. Optimal Trajectories on Ego Corridor (Comfort mint-green + Ideal Racing coral-red)
     for mode, col, lw in (("racing", (255, 110, 96), 2), ("comfort", GREEN, 3)):
         tr = res.trajectories.get(mode)
         if tr is not None and len(tr.points) >= 4:
-            # Show forward horizon x >= 0 m cleanly
             pts = tr.points[tr.points[:, 0] >= -0.5]
             if len(pts) >= 3:
                 t_px = np.round(xy_to_bev_px(pts, pw, ph)).astype(np.int32)
                 cv2.polylines(panel, [t_px], False, col, lw, cv2.LINE_AA)
 
-    # Re-draw crisp ego car on top of trajectories so car sits cleanly over lane center
+    # 11. Explicit Topological Cobordism Nodes (SPLIT / EXIT, MERGE, T-JUNCTION, INTERSECTION, S1 ROUNDABOUT)!
+    node_cols = {
+        "split": CYAN,
+        "merge": MAG,
+        "intersection": RED,
+        "t_junction": AMBER,
+        "roundabout": GOLD,
+    }
+    for nd in res.nodes[:4]:
+        u, v = xy_to_bev_px(nd.center_xy, pw, ph).astype(int)
+        if 14 <= u <= pw - 14 and 36 <= v <= ph - 20:
+            col = node_cols.get(nd.kind, GOLD)
+            cv2.circle(panel, (int(u), int(v)), 13, col, 2, cv2.LINE_AA)
+            cv2.circle(panel, (int(u), int(v)), 5, (255, 255, 255), -1, cv2.LINE_AA)
+            bw = max(92, len(nd.label) * 7 + 16)
+            bx = int(np.clip(u - bw // 2, 6, pw - bw - 6))
+            by = int(np.clip(v - 34, 42, ph - 24))
+            _box(panel, bx, by, bw, 20, (12, 16, 26), col, 2)
+            labels.append((bx + bw // 2, by + 10, nd.label, 10, col, True, "mm"))
+
+    # Re-draw crisp ego car on top
     draw_car_and_ticks(panel, pw, ph, dark_ticks=True)
 
     # Top-right clean road-type badge inside Panel 3
@@ -382,9 +415,8 @@ def render_front_camera_with_ego_ribbon(
 
     # Use silky-smooth Comfort trajectory (or Ego lane centerline) for clean minimal ego corridor carpet
     tr_c = res.trajectories.get("comfort")
-    pts_ref = tr_c.points if (tr_c is not None and len(tr_c.points) >= 5) else (
-        res.h0_lanes[res.ego_lane_idx].samples if (res.h0_lanes and 0 <= res.ego_lane_idx < len(res.h0_lanes)) else None
-    )
+    ego_dl = next((d for d in res.lanes if d.direction_class == "ego"), None)
+    pts_ref = tr_c.points if (tr_c is not None and len(tr_c.points) >= 5) else (ego_dl.string.samples if ego_dl is not None else None)
     if pts_ref is not None:
         pts_ref = pts_ref[pts_ref[:, 0] >= 4.0]
         if len(pts_ref) >= 4:
@@ -442,10 +474,10 @@ def build_readable_hud(
     texts.append((w - 22, 53, f"Width: {res.road_width_m:.1f} m", 13, FG, True, "rt"))
 
     s = res.output.map_hypothesis.strf_summary
-    obs_pct = int(round(s.observable_fraction * 100))
+    node_lbls = ", ".join(sorted({n.label for n in res.nodes})) if res.nodes else "None"
     info_rows = [
-        ("Active Lanes (H0)", f"{len(res.h0_lanes)} C2 lanes ({obs_pct}% obs / {100-obs_pct}% imag)", CYAN),
-        ("Topology", f"Crosswalks: {len(res.crosswalks)} | S1: {len(res.s1_rings)} | Betti ({s.betti_0},{s.betti_1})", GREEN),
+        ("Directions (H0)", f"{res.n_same_dir} Fwd/Branch | {res.n_oncoming} Oncoming ({res.n_branches} branches)", CYAN),
+        ("Nodes / Topology", f"{node_lbls[:24]} | CW:{len(res.crosswalks)} | B=({s.betti_0},{s.betti_1})", GREEN),
         ("Ego / Map", f"v={speed_mps:4.1f} m/s | yaw={math.degrees(yaw_rps):+4.1f} deg/s | {blend_ms:.0f} ms", MUTED),
     ]
     for i, (k, v, col) in enumerate(info_rows):
@@ -489,12 +521,12 @@ def build_readable_hud(
     cv2.line(hud, (18, 344), (w - 18, 344), BORDER, 1)
     texts.append((22, 354, "MAP LEGEND  (Panel 3 — Extracted Vector HD Road Map)", 13, MUTED, True))
     leg_row1 = [
-        ("Ego Lane (H0 MAP)", CYAN), ("Adjacent Lanes (H0)", SKY), ("Imagined Unmarked", MAG),
+        ("Ego Lane (Fwd ^)", CYAN), ("Same-Dir / Branch", SKY), ("Oncoming Dir (v)", ORANGE),
         ("Road Edge D-Brane", RED), ("Observed Divider", (190, 202, 222)),
     ]
     leg_row2 = [
-        ("Comfort Trajectory", GREEN), ("Ideal Racing Line", (255, 110, 96)), ("H1 Alt Hypothesis", AMBER),
-        ("Crosswalk Zebra", (235, 242, 252)), ("Certified S1 Ring", GOLD),
+        ("Split/Merge Node", GOLD), ("Nav Link / Comfort", GREEN), ("Ideal Racing Line", (255, 110, 96)),
+        ("Imagined Unmarked", MAG), ("H1 Alt Hypothesis", AMBER),
     ]
     for r_idx, row in enumerate((leg_row1, leg_row2)):
         yy = 380 + r_idx * 28
@@ -854,13 +886,13 @@ def main() -> None:
                 canvas = draw_texts(canvas, top_texts)
 
                 writer.append_data(canvas)
-                # Save consecutive frames (35, 38) + mid-clip (75) to verify BOTH quality AND zero frame-to-frame jumpiness!
-                if ti in (35, 38, 75):
+                # Save exact timestamps from user's 4 uploaded screenshots (1.9s, 5.5s, 7.9s; 2.1s, 7.5s) for direct side-by-side audit!
+                if ti in (19, 21, 55, 75, 79):
                     Image.fromarray(canvas).save(preview_dir / f"clip{clip_idx+1}_f{ti:03d}.png")
                 if (ti + 1) % 30 == 0 or ti == n_frames - 1:
                     print(
-                        f"  Clip {clip_idx+1} f={ti+1:3d}/{n_frames} | blend={blend_ms:.0f}ms | lanes={len(res.h0_lanes)} | "
-                        f"env={res.env_top_label} | H0={res.hyp_labels[0][1]*100:.0f}% | trajs={len(res.trajectories)} | elapsed={time.time()-t0:.0f}s",
+                        f"  Clip {clip_idx+1} f={ti+1:3d}/{n_frames} | blend={blend_ms:.0f}ms | fwd={res.n_same_dir} onc={res.n_oncoming} | "
+                        f"nodes={len(res.nodes)} | env={res.env_top_label} | trajs={len(res.trajectories)} | elapsed={time.time()-t0:.0f}s",
                         flush=True,
                     )
 

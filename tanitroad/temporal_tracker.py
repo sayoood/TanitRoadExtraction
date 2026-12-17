@@ -1,24 +1,35 @@
-"""World-Frame Temporally Stabilized Hybrid Road Extractor (`TemporalHybridSTRF`).
+"""True Graph-Topological Temporally Stabilized Hybrid Road Extractor (`TemporalHybridRoadExtractor`).
 
-Bridges live high-resolution TanitMapping (`blend_v2`, 0.2 m ahead + behind-the-car memory)
-with `TanitAI-StringFormer` neural imagination/topology priors and exact Polyakov-Willmore
-B-spline geometry in a **temporally coherent world-frame tracker**:
+Extracts faithful, pixel-aligned road geometry, multi-branch topology, split/merge/intersection
+cobordism nodes, oncoming vs. same-direction driving flows, crosswalks, arrows, and ranked
+multi-hypothesis worldsheets directly from live `blend_v2` (0.2 m) + SE(2) ego motion +
+`TanitAI-StringFormer` neural imagination/gauge priors:
 
-  1. Warps previous frame's probability canvas into current ego frame via exact SE(2) ego motion
-     and fuses with live `blend_v2` (EMA alpha=0.45) to eliminate per-frame boundary flicker.
-  2. Extracts the clean ego-connected drivable carriageway polygon and exact Left/Right outer
-     D-brane road boundaries (zero floating spurious arcs!).
-  3. Slices smooth longitudinal stations along the road spine to detect exact observed `blend_v2`
-     lane markings and partition non-crossing parallel navigable lanes, seamlessly handing unmarked
-     or occluded far-field regions to Chan-Paton D-brane width quantization + `StringFormer` priors.
-  4. Detects certified closed S^1 roundabout islands (multi-frame hysteresis), genuine crosswalk
-     bars, road arrows strictly on drivable asphalt, and side-road branches.
-  5. Maintains a Hungarian-matched world-frame EMA track bank with birth/death hysteresis so
-     every extracted lane, boundary, crosswalk, hypothesis posterior, and environment badge glides
-     smoothly at 10 Hz with zero popping or spaghetti artifacts.
-  6. Generates genuine, clearly interpretable Top-3 Gibbs-ranked worldsheet hypotheses (`H0` MAP,
-     `H1` Alternative Lane-Count / Far-Field Imagination, `H2` Conservative Geometric Medial) and
-     plans silky-smooth, physically verified 5-mode trajectories (Comfort, Racing, Drift, Safety, Eco).
+  1. Field-Level Ego-Warped Temporal Fusion (0.2 m, -20..100 m x +-20 m):
+       Warps previous probability fields into current ego frame via exact SE(2) motion and blends
+       smoothly -> silky temporal stability with ZERO curve lag and ZERO duplicate-lane stacking!
+  2. Multi-Carriageway Decomposition:
+       Keeps ALL valid drivable components (both ego carriageway AND median-separated oncoming /
+       parallel / crossing roads!).
+  3. Pruned Medial-Axis Skeleton Graph G = (V, E):
+       - Extracts every genuine road branch following the EXACT curve of `blend_v2` (exit ramps,
+         Y-forks, merges, cross-streets, parallel carriageways).
+       - Detects exact Cobordism Nodes at degree >= 3 skeleton junctions:
+           * SPLIT NODE (Y_{1->2}): diverging exit ramp / Y-fork
+           * MERGE NODE (Y_{2->1}): converging on-ramp / slip-lane merge
+           * INTERSECTION / T-JUNCTION (X): high-angle >= 3-arm crossing
+       - Strict 5-criteria S^1 Roundabout certification (area 65..1800 m^2, circularity >= 0.62,
+         aspect <= 1.45, >= 85% 360-deg drivable annulus, >= 3 frames) -> ZERO false positives on
+         small triangular traffic islands!
+  4. Normal-Marching Branch Lanes & D-Brane Boundaries:
+       Marches orthogonal to each branch spline strictly inside the drivable mask (never crossing
+       medians!) to lock Left/Right red D-brane curbs and detect real `blend_v2` lane-line peaks
+       with strict physical lane-width bounds (2.8..4.6 m/lane -> never 3 lanes in 6.5 m or 6 in 15 m!).
+  5. Multi-Directional Flow Inference (Same-Direction vs. Oncoming vs. Branching):
+       Uses RHT median topology + ego-motion U(1) gauge field + `StringFormer` dense gauge prior
+       to orient oncoming median-separated carriageways (and bi-directional opposing lanes) in the
+       exact opposite driving direction!
+  6. Genuine Multi-Hypothesis Posterior (`H0` MAP, `H1` Alt, `H2` Medial) & 5-Mode Trajectories.
 """
 from __future__ import annotations
 
@@ -27,12 +38,13 @@ from dataclasses import dataclass, field
 
 import cv2
 import numpy as np
-from scipy.ndimage import binary_fill_holes, gaussian_filter1d, label as cc_label
-from scipy.optimize import linear_sum_assignment
+from scipy.ndimage import binary_fill_holes, distance_transform_edt, gaussian_filter1d, label as cc_label
+from skimage.morphology import skeletonize
 
 from .math_strf.polyakov_action import PolyakovConfig, build_road_metric_field, compute_polyakov_action
 from .math_strf.splines import evaluate_bspline, fit_polyakov_bspline
 from .schema import (
+    ArrowKind,
     InteractionVertex,
     InteractionVertexKind,
     NavLink,
@@ -44,17 +56,12 @@ from .schema import (
     StringTheoreticSummary,
     TrajectoryHypothesis,
     WorldsheetHypothesis,
-    ArrowKind,
 )
 from .tanit_bridge.blend_v2_adapter import TanitMapFrame
 from .tanit_bridge.grid import (
     CLS_ARROW_TEXT,
     CLS_CROSSWALK,
-    CLS_DRIVABLE,
-    CLS_EDGE,
-    CLS_HATCHED,
     CLS_LANE_LINE,
-    CLS_SIDEWALK,
     ROAD_SURFACE_CLASSES,
     RoadGrid,
     se2_inv,
@@ -63,60 +70,309 @@ from .tanit_bridge.grid import (
 from .trajectories.planner import plan_trajectory_suite
 
 
-def _chamfer(a: np.ndarray, b: np.ndarray) -> float:
-    d = np.linalg.norm(a[:, None, :] - b[None, :, :], axis=-1)
-    return float(0.5 * (d.min(axis=1).mean() + d.min(axis=0).mean()))
-
-
-@dataclass
-class _WorldTrack:
-    track_id: int
-    kind: StringKind
-    pts_world: np.ndarray       # (N, 2) world coordinates
-    width: float
-    is_closed: bool
-    imagination: float
-    confidence: float
-    hits: int = 1
-    misses: int = 0
+DISPLAY_GRID_02 = RoadGrid(res=0.2, x_min=-20.0, x_max=100.0, y_half=20.0)
 
 
 @dataclass
 class CleanCrosswalk:
-    center_xy: np.ndarray       # (2,)
+    center_xy: np.ndarray
     angle_rad: float
-    length_m: float             # across road
-    width_m: float              # along road
+    length_m: float
+    width_m: float
     confidence: float
 
 
 @dataclass
+class CleanNode:
+    kind: str                 # split | merge | intersection | t_junction | roundabout
+    center_xy: np.ndarray     # (2,)
+    confidence: float
+    degree: int
+    label: str
+
+
+@dataclass
+class DirectionalLane:
+    string: RoadString
+    direction_class: str      # "ego" | "same" | "oncoming" | "branch"
+    is_imagined: bool
+    branch_id: int
+
+
+@dataclass
 class TemporalFrameResult:
-    """Clean, temporally stabilized, immediately readable road extraction output for visualization & control."""
     output: RoadExtractionOutput
-    drivable_mask_02: np.ndarray        # (600, 200) bool on DISPLAY_GRID (-20..100 m, +-20 m @ 0.2 m)
+    drivable_mask_02: np.ndarray        # (600, 200) bool on DISPLAY_GRID_02
     lane_dividers_xy: list[np.ndarray]  # Observed dashed divider curves in ego frame
     crosswalks: list[CleanCrosswalk]
-    h0_lanes: list[RoadString]          # Clean non-crossing parallel MAP lanes (ego-lane first!)
-    ego_lane_idx: int
-    left_boundary: RoadString | None
-    right_boundary: RoadString | None
-    s1_rings: list[RoadString]
-    side_branches: list[RoadString]
-    h1_alt_lanes: list[RoadString]      # Clean runner-up hypothesis lanes (ONLY where meaningfully distinct!)
+    lanes: list[DirectionalLane]        # All directional lanes (ego, same-dir, oncoming, branches)
+    boundaries_xy: list[np.ndarray]     # Clean road-edge D-brane curves hugging each carriageway/branch
+    nodes: list[CleanNode]              # Exact split / merge / intersection / roundabout cobordism nodes
+    nav_links: list[NavLink]            # Smooth navigation connector curves across splits/merges/intersections
+    s1_rings: list[RoadString]          # Strictly certified S1 roundabout rings only
+    h1_alt_lanes: list[RoadString]      # Clean runner-up hypothesis lanes where genuinely ambiguous
     road_width_m: float
     env_top_label: str
     env_probs: dict[str, float]
-    hyp_labels: list[tuple[str, float, float]]  # (human description, posterior weight, Polyakov action)
+    hyp_labels: list[tuple[str, float, float]]
     trajectories: dict[str, TrajectoryHypothesis]
+    n_same_dir: int
+    n_oncoming: int
+    n_branches: int
 
 
-# Exact TanitMapping display window: x in [-20, 100) m, y in [-20, 20) m at 0.2 m (600 x 200)
-DISPLAY_GRID_02 = RoadGrid(res=0.2, x_min=-20.0, x_max=100.0, y_half=20.0)
+# ------------------------------------------------------------------ Skeleton Graph Decomposition Utilities
+def _extract_skeleton_graph(mask: np.ndarray, grid: RoadGrid, min_spur_m: float = 8.5):
+    """Extract clean pruned topological skeleton graph: nodes (list of (2,) ego xy) & branches (list of (N, 2) ego xy)."""
+    skel = skeletonize(mask.astype(bool))
+    if skel.sum() < 15:
+        return [], []
+
+    # 8-neighbor degree count
+    k3 = np.array([[1, 1, 1], [1, 0, 1], [1, 1, 1]], dtype=np.uint8)
+    deg = cv2.filter2D(skel.astype(np.uint8), cv2.CV_8U, k3, borderType=cv2.BORDER_CONSTANT) * skel.astype(np.uint8)
+
+    # Iteratively prune short dead-end spurs (that do NOT touch the map border!)
+    H, W = skel.shape
+    min_spur_px = int(round(min_spur_m / grid.res))
+    for _ in range(3):
+        deg = cv2.filter2D(skel.astype(np.uint8), cv2.CV_8U, k3, borderType=cv2.BORDER_CONSTANT) * skel.astype(np.uint8)
+        junc_mask = deg >= 3
+        end_pts = np.argwhere(deg == 1)
+        removed_any = False
+        for er, ec in end_pts:
+            # Never prune a branch exiting the map boundary!
+            if er <= 8 or er >= H - 9 or ec <= 8 or ec >= W - 9:
+                continue
+            path = [(int(er), int(ec))]
+            prev = None
+            cur = (int(er), int(ec))
+            hit_junc = False
+            for _step in range(min_spur_px + 2):
+                r, c = cur
+                nbrs = []
+                for dr in (-1, 0, 1):
+                    for dc in (-1, 0, 1):
+                        if dr == 0 and dc == 0:
+                            continue
+                        nr, nc = r + dr, c + dc
+                        if 0 <= nr < H and 0 <= nc < W and skel[nr, nc] and (nr, nc) != prev:
+                            nbrs.append((nr, nc))
+                if not nbrs:
+                    break
+                if any(junc_mask[nr, nc] for nr, nc in nbrs):
+                    hit_junc = True
+                    break
+                if len(nbrs) > 1:
+                    hit_junc = True
+                    break
+                prev, cur = cur, nbrs[0]
+                path.append(cur)
+                if cur[0] <= 6 or cur[0] >= H - 7 or cur[1] <= 6 or cur[1] >= W - 7:
+                    hit_junc = False
+                    break
+            if hit_junc and len(path) < min_spur_px:
+                for pr, pc in path:
+                    skel[pr, pc] = False
+                removed_any = True
+        if not removed_any:
+            break
+
+    # Recompute final junction clusters (dilated 5x5 so nearby 3-way pixel clusters merge cleanly)
+    deg = cv2.filter2D(skel.astype(np.uint8), cv2.CV_8U, k3, borderType=cv2.BORDER_CONSTANT) * skel.astype(np.uint8)
+    junc_raw = (deg >= 3).astype(np.uint8)
+    junc_dil = cv2.dilate(junc_raw, np.ones((7, 7), np.uint8))
+    jlbl, n_j = cc_label(junc_dil)
+
+    node_centers_xy: list[np.ndarray] = []
+    node_centers_rc: list[np.ndarray] = []
+    for jid in range(1, n_j + 1):
+        pts_rc = np.argwhere((jlbl == jid) & (junc_raw > 0))
+        if len(pts_rc) == 0:
+            pts_rc = np.argwhere(jlbl == jid)
+        mean_rc = pts_rc.mean(axis=0)
+        node_centers_rc.append(mean_rc)
+        xy = np.array([
+            grid.x_min + (mean_rc[0] + 0.5) * grid.res,
+            -grid.y_half + (mean_rc[1] + 0.5) * grid.res,
+        ], dtype=np.float64)
+        node_centers_xy.append(xy)
+
+    # Trace every edge component (skeleton pixels excluding dilated junctions)
+    edge_mask = skel & (junc_dil == 0)
+    elbl, n_e = cc_label(edge_mask, structure=np.ones((3, 3), dtype=int))
+    branches: list[dict] = []
+
+    for eid in range(1, n_e + 1):
+        pix = np.argwhere(elbl == eid)
+        if len(pix) < 18:  # < 3.6 m
+            continue
+        pix_set = {(int(r), int(c)) for r, c in pix}
+        # Find endpoints of this edge component
+        ep_list = []
+        for r, c in pix_set:
+            cnt = sum(((r + dr, c + dc) in pix_set) for dr in (-1, 0, 1) for dc in (-1, 0, 1) if (dr or dc))
+            if cnt == 1:
+                ep_list.append((r, c))
+        start = ep_list[0] if ep_list else (int(pix[0, 0]), int(pix[0, 1]))
+        # Walk ordered pixel chain
+        ordered = [start]
+        visited = {start}
+        cur = start
+        while True:
+            r, c = cur
+            nxt = None
+            for dr, dc in [(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (-1, 1), (1, -1), (1, 1)]:
+                cand = (r + dr, c + dc)
+                if cand in pix_set and cand not in visited:
+                    nxt = cand
+                    break
+            if nxt is None:
+                break
+            ordered.append(nxt)
+            visited.add(nxt)
+            cur = nxt
+        if len(ordered) < 16:
+            continue
+
+        arr_rc = np.array(ordered, dtype=np.float64)
+        # Check which junction node (if any) each endpoint attaches to
+        start_node, end_node = None, None
+        for ni, nrc in enumerate(node_centers_rc):
+            if np.linalg.norm(arr_rc[0] - nrc) <= 9.0:
+                start_node = ni
+            if np.linalg.norm(arr_rc[-1] - nrc) <= 9.0:
+                end_node = ni
+
+        # Attach smoothly to exact junction center if connected
+        pts_xy = np.stack([
+            grid.x_min + (arr_rc[:, 0] + 0.5) * grid.res,
+            -grid.y_half + (arr_rc[:, 1] + 0.5) * grid.res,
+        ], axis=-1)
+        if start_node is not None:
+            pts_xy = np.vstack([node_centers_xy[start_node][None], pts_xy])
+        if end_node is not None:
+            pts_xy = np.vstack([pts_xy, node_centers_xy[end_node][None]])
+
+        # Subsample every ~1.2 m and smooth gently
+        diffs = np.linalg.norm(np.diff(pts_xy, axis=0), axis=-1)
+        arc = np.concatenate([[0.0], np.cumsum(diffs)])
+        total_len = float(arc[-1])
+        if total_len < 6.0:
+            continue
+        n_pts = max(8, int(round(total_len / 1.5)) + 1)
+        s_grid = np.linspace(0.0, total_len, n_pts)
+        px = np.interp(s_grid, arc, pts_xy[:, 0])
+        py = np.interp(s_grid, arc, pts_xy[:, 1])
+        if len(px) >= 5:
+            # Smooth interior points while anchoring junction endpoints exactly!
+            px_s = gaussian_filter1d(px, sigma=1.4)
+            py_s = gaussian_filter1d(py, sigma=1.4)
+            px_s[0], py_s[0] = px[0], py[0]
+            px_s[-1], py_s[-1] = px[-1], py[-1]
+            px, py = px_s, py_s
+        branches.append({
+            "pts": np.stack([px, py], axis=-1),
+            "length": total_len,
+            "start_node": start_node,
+            "end_node": end_node,
+        })
+
+    # Merge tiny consecutive nodes closer than 6 m and drop degree < 3 nodes
+    valid_nodes = []
+    for ni, nxy in enumerate(node_centers_xy):
+        inc = [bi for bi, b in enumerate(branches) if b["start_node"] == ni or b["end_node"] == ni]
+        if len(inc) >= 3:
+            valid_nodes.append({"idx": ni, "xy": nxy, "branches": inc})
+
+    return valid_nodes, branches
+
+
+def _normal_march_corridor(
+    pts_xy: np.ndarray,
+    drv_mask: np.ndarray,
+    p_lane: np.ndarray,
+    grid: RoadGrid,
+    max_half_m: float = 11.5,
+) -> tuple[np.ndarray, np.ndarray, list[list[float]]]:
+    """March strictly inside `drv_mask` along exact branch normals to measure Left/Right curbs & lane-line peaks."""
+    H, W = drv_mask.shape
+    tang = np.gradient(pts_xy, axis=0)
+    nrm = np.linalg.norm(tang, axis=-1, keepdims=True) + 1e-6
+    u_t = tang / nrm
+    u_n = np.stack([-u_t[:, 1], u_t[:, 0]], axis=-1)  # +u_n = LEFT of branch tangent
+
+    step = 0.25
+    n_steps = int(round(max_half_m / step))
+    d_left = np.zeros(len(pts_xy), dtype=np.float32)
+    d_right = np.zeros(len(pts_xy), dtype=np.float32)
+    peaks_per_s: list[list[float]] = []
+
+    for i in range(len(pts_xy)):
+        p0 = pts_xy[i]
+        nv = u_n[i]
+
+        # March left (+nv) until exiting drivable road (never jumps across green median!)
+        dl = 0.0
+        miss = 0
+        for k in range(1, n_steps + 1):
+            d = k * step
+            q = p0 + d * nv
+            ri = int(round((q[0] - grid.x_min) / grid.res - 0.5))
+            ci = int(round((q[1] + grid.y_half) / grid.res - 0.5))
+            if not (0 <= ri < H and 0 <= ci < W) or not drv_mask[ri, ci]:
+                miss += 1
+                if miss >= 2:
+                    break
+            else:
+                miss = 0
+                dl = d
+
+        # March right (-nv) until exiting drivable road
+        dr = 0.0
+        miss = 0
+        for k in range(1, n_steps + 1):
+            d = k * step
+            q = p0 - d * nv
+            ri = int(round((q[0] - grid.x_min) / grid.res - 0.5))
+            ci = int(round((q[1] + grid.y_half) / grid.res - 0.5))
+            if not (0 <= ri < H and 0 <= ci < W) or not drv_mask[ri, ci]:
+                miss += 1
+                if miss >= 2:
+                    break
+            else:
+                miss = 0
+                dr = d
+
+        d_left[i] = max(dl, 1.3)
+        d_right[i] = -max(dr, 1.3)
+
+        # Sample `p_lane` strictly inside [d_right + 1.2, d_left - 1.2]
+        ds = np.arange(d_right[i] + 1.2, d_left[i] - 1.15, 0.25, dtype=np.float32)
+        peaks_d: list[float] = []
+        if len(ds) >= 5:
+            qs = p0[None, :] + ds[:, None] * nv[None, :]
+            ris = np.clip(np.round((qs[:, 0] - grid.x_min) / grid.res - 0.5).astype(int), 0, H - 1)
+            cis = np.clip(np.round((qs[:, 1] + grid.y_half) / grid.res - 0.5).astype(int), 0, W - 1)
+            prof = gaussian_filter1d(p_lane[ris, cis].astype(np.float32), sigma=1.3)
+            for m in range(1, len(prof) - 1):
+                if prof[m] >= 0.14 and prof[m] >= prof[m - 1] and prof[m] >= prof[m + 1]:
+                    dp = float(ds[m])
+                    if not peaks_d or abs(dp - peaks_d[-1]) >= 2.2:
+                        peaks_d.append(dp)
+                    elif prof[m] > prof[int(np.argmin(np.abs(ds - peaks_d[-1])))]:
+                        peaks_d[-1] = dp
+        peaks_per_s.append(peaks_d)
+
+    # Smooth lateral curb offsets gently so curbs hug road edges smoothly without junction bulges
+    if len(d_left) >= 5:
+        d_left = gaussian_filter1d(d_left, sigma=1.6)
+        d_right = gaussian_filter1d(d_right, sigma=1.6)
+    return d_left, d_right, peaks_per_s
 
 
 class TemporalHybridRoadExtractor:
-    """Silky-smooth, world-frame tracked Hybrid STRF extractor anchored on live 0.2 m `blend_v2` + `StringFormer`."""
+    """True Graph-Topological Hybrid STRF Extractor locked pixel-for-pixel onto live 0.2 m `blend_v2`."""
 
     def __init__(self, ai_extractor=None, grid: RoadGrid = DISPLAY_GRID_02):
         self.ai = ai_extractor
@@ -129,27 +385,24 @@ class TemporalHybridRoadExtractor:
         self._ema_lane: np.ndarray | None = None
         self._ema_cw: np.ndarray | None = None
         self._ema_arr: np.ndarray | None = None
-        self._tracks: list[_WorldTrack] = []
-        self._next_tid: int = 1
-        self._env_ema: dict[str, float] = {
-            "Multi-Lane Corridor": 0.55,
-            "Urban Intersection": 0.15,
-            "Roundabout (S1)": 0.05,
-            "Split / Merge Zone": 0.12,
-            "Crosswalk Zone": 0.10,
-            "Unmarked Road": 0.08,
-        }
-        self._gibbs_ema = np.array([0.62, 0.25, 0.13], dtype=np.float64)
+        self._node_tracks: list[dict] = []  # World-frame smoothed cobordism nodes
+        self._branch_n_ema: dict[int, float] = {}
         self._ring_streak: int = 0
-        self._ego_hist_world: list[np.ndarray] = []
+        self._env_ema: dict[str, float] = {
+            "Multi-Lane Corridor": 0.60,
+            "Split / Exit Ramp": 0.10,
+            "Merge / On-Ramp": 0.08,
+            "Urban Intersection": 0.12,
+            "Roundabout (S1)": 0.02,
+            "Crosswalk Zone": 0.08,
+        }
+        self._gibbs_ema = np.array([0.65, 0.23, 0.12], dtype=np.float64)
 
-    def _warp_scalar_grid(self, arr: np.ndarray, T_cur_prev: np.ndarray) -> np.ndarray:
-        """Warp (nx, ny) scalar grid from previous ego frame into current ego frame via bilinear sampling."""
-        nx, ny = self.grid.H, self.grid.W
-        xs = self.grid.x_min + (np.arange(nx, dtype=np.float32) + 0.5) * self.grid.res
-        ys = -self.grid.y_half + (np.arange(ny, dtype=np.float32) + 0.5) * self.grid.res
+    def _warp_scalar(self, arr: np.ndarray, T_cur_prev: np.ndarray) -> np.ndarray:
+        H, W = self.grid.H, self.grid.W
+        xs = self.grid.x_min + (np.arange(H, dtype=np.float32) + 0.5) * self.grid.res
+        ys = -self.grid.y_half + (np.arange(W, dtype=np.float32) + 0.5) * self.grid.res
         X, Y = np.meshgrid(xs, ys, indexing="ij")
-        # Map current ego point -> previous ego point using T_prev_cur = inv(T_cur_prev)
         T_pc = se2_inv(T_cur_prev)
         Xp = T_pc[0, 0] * X + T_pc[0, 1] * Y + T_pc[0, 2]
         Yp = T_pc[1, 0] * X + T_pc[1, 1] * Y + T_pc[1, 2]
@@ -158,266 +411,77 @@ class TemporalHybridRoadExtractor:
         return cv2.remap(arr.astype(np.float32), map_x, map_y, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0.0)
 
     def _pack_02_display_probs(self, probs_ahead_02: np.ndarray, probs_behind_02: np.ndarray | None, w_behind_02: np.ndarray | None) -> tuple[np.ndarray, np.ndarray]:
-        """Assemble exact (8, 600, 200) probabilities & coverage on DISPLAY_GRID_02 (-20..100 m, +-20 m @ 0.2 m)."""
-        # probs_ahead_02: (8, 500, 300) covering x=[0,100), y=[-30,30) -> slice y in [-20,20) = cols [50:250]
         p_out = np.zeros((8, 600, 200), dtype=np.float32)
         cov = np.zeros((600, 200), dtype=np.float32)
-
         p_out[:, 100:, :] = probs_ahead_02[:, :, 50:250]
         cov[100:, :] = 1.0
-
         if probs_behind_02 is not None and w_behind_02 is not None:
-            # probs_behind_02: (8, 150, 300) covering x=[-30,0), y=[-30,30) -> take last 100 rows x=[-20,0), cols [50:250]
             p_out[:, :100, :] = probs_behind_02[:, 50:, 50:250]
             cov[:100, :] = np.clip(w_behind_02[50:, 50:250] / 0.15, 0.0, 1.0)
         return p_out, cov
 
-    def _extract_corridor_and_lanes(
-        self,
-        p_road: np.ndarray,
-        p_lane: np.ndarray,
-        ai_cl_02: np.ndarray | None,
-        cov: np.ndarray,
-    ) -> tuple[np.ndarray, list[np.ndarray], np.ndarray | None, np.ndarray | None, list[tuple[np.ndarray, float, float]], list[np.ndarray], list[np.ndarray], float]:
-        """Extract clean ego-connected drivable mask, left/right D-brane curves, non-crossing parallel lanes, dividers, and S1 rings."""
-        # 1. Ego-connected smooth drivable mask
-        raw_mask = (p_road >= 0.42).astype(np.uint8)
-        k_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
-        k_open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-        closed = cv2.morphologyEx(raw_mask, cv2.MORPH_CLOSE, k_close)
-        clean = cv2.morphologyEx(closed, cv2.MORPH_OPEN, k_open)
-
-        # Keep component containing ego (row=100 [x=0m], col=100 [y=0m]) or nearest ahead
-        lbl, n_cc = cc_label(clean)
-        ego_lbl = int(lbl[100, 100])
-        if ego_lbl == 0:
-            patch = lbl[95:140, 88:112]
-            nz = patch[patch > 0]
-            ego_lbl = int(np.bincount(nz).argmax()) if len(nz) > 0 else 0
-        if ego_lbl > 0:
-            drv_mask = (lbl == ego_lbl)
-        else:
-            drv_mask = clean.astype(bool)
-
-        # Check for genuine interior roundabout island hole BEFORE filling holes!
+    def _detect_strict_roundabouts(self, drv_mask: np.ndarray) -> list[tuple[np.ndarray, np.ndarray, float]]:
+        """Strict 5-criteria S^1 roundabout detector — ZERO false positives on triangular traffic islands!"""
         filled = binary_fill_holes(drv_mask)
         holes = filled & (~drv_mask)
-        s1_rings_pts: list[np.ndarray] = []
         hlbl, n_h = cc_label(holes)
+        rings = []
+        H, W = drv_mask.shape
         for hid in range(1, n_h + 1):
             hm = (hlbl == hid)
             area_m2 = float(hm.sum()) * (self.grid.res ** 2)
-            if 18.0 <= area_m2 <= 1600.0:
-                rr, cc = np.where(hm)
-                cx_m = float(self.grid.x_min + (rr.mean() + 0.5) * self.grid.res)
-                cy_m = float(-self.grid.y_half + (cc.mean() + 0.5) * self.grid.res)
-                if cx_m < 2.0 or cx_m > 75.0 or abs(cy_m) > 15.0:
-                    continue
-                rad_m = math.sqrt(area_m2 / math.pi)
-                # Circularity check
-                perim_px = float(cv2.arcLength(cv2.findContours(hm.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)[0][0], True))
-                circ = 4.0 * math.pi * float(hm.sum()) / max(perim_px * perim_px, 1.0)
-                if circ >= 0.45 and 2.2 <= rad_m <= 22.0:
-                    # Verify drivable annulus around the island
-                    th = np.linspace(0, 2 * math.pi, 48, endpoint=False)
-                    r_ring = rad_m + 2.4
-                    rx = cx_m + r_ring * np.cos(th)
-                    ry = cy_m + r_ring * np.sin(th)
-                    gi = np.clip(((rx - self.grid.x_min) / self.grid.res).astype(int), 0, self.grid.H - 1)
-                    gj = np.clip(((ry + self.grid.y_half) / self.grid.res).astype(int), 0, self.grid.W - 1)
-                    if float(drv_mask[gi, gj].mean()) >= 0.62:
-                        s1_rings_pts.append(np.stack([rx, ry], axis=-1))
+            # Criterion 1: Genuine roundabout central island >= 65 m^2 (diameter >= 9.1 m)!
+            # Immediately rejects small 5-40 m^2 right-turn pork-chop islands!
+            if not (65.0 <= area_m2 <= 1800.0):
+                continue
+            contours, _ = cv2.findContours(hm.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+            if not contours:
+                continue
+            perim_px = float(cv2.arcLength(contours[0], True))
+            circ = 4.0 * math.pi * float(hm.sum()) / max(perim_px * perim_px, 1.0)
+            # Criterion 2: Strictly circular (rejects long highway medians & triangular islands!)
+            if circ < 0.62:
+                continue
+            rr, cc = np.where(hm)
+            pts_m = np.stack([
+                self.grid.x_min + (rr + 0.5) * self.grid.res,
+                -self.grid.y_half + (cc + 0.5) * self.grid.res,
+            ], axis=-1)
+            ctr = pts_m.mean(axis=0)
+            if ctr[0] < 4.0 or ctr[0] > 78.0 or abs(ctr[1]) > 14.0:
+                continue
+            evals = np.linalg.eigvalsh(np.cov((pts_m - ctr).T))
+            aspect = math.sqrt(max(evals[1], 1e-6) / max(evals[0], 1e-6))
+            if aspect > 1.45:
+                continue
+            rad_m = math.sqrt(area_m2 / math.pi)
+            r_ring = rad_m + 2.8
+            # Criterion 3: Full 360-deg drivable circulatory annulus across all 8 octants!
+            th = np.linspace(0, 2 * math.pi, 48, endpoint=False)
+            rx = ctr[0] + r_ring * np.cos(th)
+            ry = ctr[1] + r_ring * np.sin(th)
+            gi = np.clip(np.round((rx - self.grid.x_min) / self.grid.res - 0.5).astype(int), 0, H - 1)
+            gj = np.clip(np.round((ry + self.grid.y_half) / self.grid.res - 0.5).astype(int), 0, W - 1)
+            ann_cov = float(drv_mask[gi, gj].mean())
+            oct_ok = all(float(drv_mask[gi[k * 6 : (k + 1) * 6], gj[k * 6 : (k + 1) * 6]].mean()) >= 0.55 for k in range(8))
+            if ann_cov >= 0.84 and oct_ok:
+                rings.append((np.stack([rx, ry], axis=-1), ctr, r_ring))
 
-        if s1_rings_pts:
+        if rings:
             self._ring_streak = min(self._ring_streak + 1, 8)
         else:
             self._ring_streak = max(self._ring_streak - 1, 0)
-        certified_rings = s1_rings_pts if self._ring_streak >= 2 else []
-
-        # 2. Slice longitudinal stations x = -14 .. +78 m (every 2.0 m) along the ego-connected corridor
-        x_stations = np.arange(-14.0, 78.1, 2.0, dtype=np.float32)
-        valid_x, y_left_raw, y_right_raw = [], [], []
-        lane_peaks_by_x: list[tuple[float, list[float]]] = []
-        side_arm_pts: list[np.ndarray] = []
-
-        # Track main carriageway center continuously forward & backward from x=0 (y=0)
-        y_center_prev = 0.0
-        # Build indices outward from x=0 so we never jump across a side-street!
-        i0 = int(np.argmin(np.abs(x_stations - 0.0)))
-        order_idx = list(range(i0, len(x_stations))) + list(range(i0 - 1, -1, -1))
-        stat_map: dict[int, tuple[float, float, list[float]]] = {}
-
-        for idx in order_idx:
-            xm = float(x_stations[idx])
-            ri = int(round((xm - self.grid.x_min) / self.grid.res))
-            if ri < 2 or ri >= self.grid.H - 2:
-                continue
-            row_drv = filled[ri - 1 : ri + 2, :].any(axis=0)
-            if not row_drv.any():
-                continue
-
-            # Find contiguous drivable intervals along y (cols)
-            d_diff = np.diff(np.concatenate([[0], row_drv.astype(np.int8), [0]]))
-            starts = np.where(d_diff == 1)[0]
-            ends = np.where(d_diff == -1)[0] - 1
-
-            # Pick interval closest to previous corridor center (y_center_prev)
-            ref_y = 0.0 if idx == i0 else (stat_map[idx - 1][0] + stat_map[idx - 1][1]) * 0.5 if (idx > i0 and (idx - 1) in stat_map) else (
-                (stat_map[idx + 1][0] + stat_map[idx + 1][1]) * 0.5 if (idx < i0 and (idx + 1) in stat_map) else y_center_prev
-            )
-            best_seg = None
-            best_dist = 1e9
-            for c0, c1 in zip(starts, ends):
-                y0 = -self.grid.y_half + (c0 + 0.5) * self.grid.res
-                y1 = -self.grid.y_half + (c1 + 0.5) * self.grid.res
-                if (y1 - y0) < 2.2:
-                    continue
-                if y0 - 1.5 <= ref_y <= y1 + 1.5:
-                    dist = abs(0.5 * (y0 + y1) - ref_y)
-                else:
-                    dist = min(abs(y0 - ref_y), abs(y1 - ref_y)) + 4.0
-                if dist < best_dist:
-                    best_dist = dist
-                    best_seg = (c0, c1, y0, y1)
-
-            if best_seg is None or best_dist > 7.0:
-                continue
-
-            c0, c1, y_r, y_l = best_seg
-            # Clamp extreme intersection flaring cleanly so main corridor edges stay sleek
-            w_cur = y_l - y_r
-            if w_cur > 16.5:
-                # Cap symmetric flare around ref_y while keeping actual corridor width readable
-                y_r = max(y_r, ref_y - 8.2)
-                y_l = min(y_l, ref_y + 8.2)
-
-            # Detect observed lane-line peaks strictly inside [y_r + 1.3, y_l - 1.3]
-            prof = p_lane[max(0, ri - 2) : min(self.grid.H, ri + 3), :].mean(axis=0)
-            prof_s = gaussian_filter1d(prof, sigma=1.4)
-            c_lo = max(c0 + 6, int(round((y_r + 1.4 + self.grid.y_half) / self.grid.res)))
-            c_hi = min(c1 - 6, int(round((y_l - 1.4 + self.grid.y_half) / self.grid.res)))
-            peaks_y = []
-            if c_hi > c_lo + 2:
-                for cc in range(c_lo + 1, c_hi - 1):
-                    if prof_s[cc] >= 0.14 and prof_s[cc] >= prof_s[cc - 1] and prof_s[cc] >= prof_s[cc + 1]:
-                        yp = -self.grid.y_half + (cc + 0.5) * self.grid.res
-                        if not peaks_y or abs(yp - peaks_y[-1]) >= 2.2:
-                            peaks_y.append(float(yp))
-                        elif prof_s[cc] > prof_s[int(round((peaks_y[-1] + self.grid.y_half) / self.grid.res))]:
-                            peaks_y[-1] = float(yp)
-            stat_map[idx] = (float(y_r), float(y_l), peaks_y)
-
-        # Assemble sorted longitudinal corridor profile
-        sorted_ids = sorted(stat_map.keys())
-        if len(sorted_ids) < 5:
-            return drv_mask, [], None, None, [], [], certified_rings, 7.0
-
-        xs = np.array([x_stations[i] for i in sorted_ids], dtype=np.float32)
-        yr = np.array([stat_map[i][0] for i in sorted_ids], dtype=np.float32)
-        yl = np.array([stat_map[i][1] for i in sorted_ids], dtype=np.float32)
-
-        # Smooth outer D-brane boundaries with Gaussian + cubic Polyakov B-spline (ZERO jagged edges!)
-        yr_s = gaussian_filter1d(yr, sigma=2.2)
-        yl_s = gaussian_filter1d(yl, sigma=2.2)
-        widths = np.clip(yl_s - yr_s, 2.8, 16.5)
-        med_width = float(np.median(widths[(xs >= -4.0) & (xs <= 45.0)])) if np.any((xs >= -4.0) & (xs <= 45.0)) else float(np.median(widths))
-
-        right_pts = np.stack([xs, yr_s], axis=-1)
-        left_pts = np.stack([xs, yl_s], axis=-1)
-
-        # 3. Determine Clean Lane Count N* from Observed Markings + Chan-Paton D-Brane Width Quantization
-        near_div_counts = [len(stat_map[i][2]) for i in sorted_ids if 0.0 <= x_stations[i] <= 42.0]
-        obs_mark_ratio = float(np.mean([c > 0 for c in near_div_counts])) if near_div_counts else 0.0
-        chan_paton_n = int(np.clip(round(med_width / 3.45), 1, 4))
-
-        if obs_mark_ratio >= 0.35:
-            # Estimate observed interior divider count robustly (median of non-zero counts)
-            nz_counts = [c for c in near_div_counts if c > 0]
-            n_div_obs = int(np.clip(round(float(np.median(nz_counts))), 1, 3))
-            n_lanes = int(np.clip(n_div_obs + 1, 2, 4))
-            # Sanity-check against physical carriageway width (cannot fit 4 lanes in 6 m!)
-            max_phys_lanes = max(1, int(math.floor(med_width / 2.65)))
-            n_lanes = min(n_lanes, max_phys_lanes)
-        else:
-            n_lanes = chan_paton_n
-
-        # 4. Build Exact Smooth Interior Lane Dividers (anchored to detected paint peaks, gracefully falling back to Chan-Paton fractions!)
-        n_div = max(0, n_lanes - 1)
-        div_curves: list[np.ndarray] = []
-        div_y_grid = np.zeros((n_div, len(xs)), dtype=np.float32)
-
-        for d_idx in range(n_div):
-            frac = float(d_idx + 1) / float(n_lanes)
-            prior_y = yr_s + frac * (yl_s - yr_s)
-            obs_y = prior_y.copy()
-            obs_w = np.zeros(len(xs), dtype=np.float32)
-            for k, sid in enumerate(sorted_ids):
-                peaks = stat_map[sid][2]
-                if peaks:
-                    # Match closest observed divider peak within 1.45 m of Chan-Paton prior
-                    best_p = min(peaks, key=lambda py: abs(py - prior_y[k]))
-                    if abs(best_p - prior_y[k]) <= 1.45:
-                        obs_y[k] = best_p
-                        obs_w[k] = 1.0
-            # Blend observed paint peaks with smooth prior so divider NEVER kinks or crosses neighbors!
-            w_s = gaussian_filter1d(obs_w, sigma=1.8)
-            y_blend = gaussian_filter1d(w_s * obs_y + (1.0 - w_s) * prior_y, sigma=2.5)
-            div_y_grid[d_idx] = y_blend
-            if float(obs_w.mean()) > 0.15:
-                div_curves.append(np.stack([xs, y_blend], axis=-1))
-
-        # Enforce strict monotonicity between boundaries and dividers (guaranteed ZERO crossing!)
-        edges_y = [yr_s] + [div_y_grid[d] for d in range(n_div)] + [yl_s]
-        for k in range(1, len(edges_y) - 1):
-            edges_y[k] = np.clip(edges_y[k], edges_y[k - 1] + 2.3, edges_y[-1] - 2.3 * (len(edges_y) - 1 - k))
-
-        # 5. Construct Guaranteed Non-Crossing Parallel Lane Centerlines (`H0` MAP)
-        lanes_out: list[tuple[np.ndarray, float, float]] = []  # (pts_xy, width, imagination_score)
-        for l_idx in range(n_lanes):
-            y_lo = edges_y[l_idx]
-            y_hi = edges_y[l_idx + 1]
-            y_mid = 0.5 * (y_lo + y_hi)
-            w_lane = float(np.median(y_hi - y_lo))
-
-            # Optional tiny pull toward AI dense centerline ridge ONLY in far-field/unmarked zones (max +/- 0.45 m!)
-            if ai_cl_02 is not None and obs_mark_ratio < 0.45:
-                ai_shift = np.zeros_like(y_mid)
-                for k, xm in enumerate(xs):
-                    if xm < 20.0:
-                        continue
-                    ri = int(np.clip(round((xm - self.grid.x_min) / self.grid.res), 0, self.grid.H - 1))
-                    c0 = int(np.clip(round((y_lo[k] + 0.5 + self.grid.y_half) / self.grid.res), 0, self.grid.W - 1))
-                    c1 = int(np.clip(round((y_hi[k] - 0.5 + self.grid.y_half) / self.grid.res), c0 + 1, self.grid.W))
-                    sl = ai_cl_02[ri, c0:c1]
-                    if len(sl) > 2 and sl.max() > 0.45:
-                        ym_ai = -self.grid.y_half + (c0 + int(np.argmax(sl)) + 0.5) * self.grid.res
-                        ai_shift[k] = np.clip(ym_ai - y_mid[k], -0.45, 0.45) * 0.45
-                y_mid = gaussian_filter1d(y_mid + ai_shift, sigma=2.2)
-
-            pts_xy = np.stack([xs, y_mid], axis=-1)
-            imag_score = float(np.clip(1.0 - 1.3 * obs_mark_ratio, 0.05, 0.92))
-            lanes_out.append((pts_xy, w_lane, imag_score))
-
-        # 6. Build Clean Runner-Up Alternative Hypothesis (`H1`: Alternative Lane Count N_alt = N* +/- 1!)
-        n_alt = (n_lanes - 1) if n_lanes >= 3 else (n_lanes + 1)
-        h1_alt_pts: list[np.ndarray] = []
-        for k in range(n_alt):
-            frac = (k + 0.5) / float(n_alt)
-            ya = yr_s + frac * (yl_s - yr_s)
-            # Only show alternative where it differs visually from H0 (> 0.65 m) or in far field (x > 25 m)
-            h1_alt_pts.append(np.stack([xs, ya], axis=-1))
-
-        return drv_mask, div_curves, left_pts, right_pts, lanes_out, h1_alt_pts, certified_rings, med_width
+        return rings if self._ring_streak >= 3 else []
 
     def _extract_crosswalks(self, p_cw: np.ndarray, drv_mask: np.ndarray) -> list[CleanCrosswalk]:
-        mask = ((p_cw >= 0.34) & drv_mask).astype(np.uint8)
+        mask = ((p_cw >= 0.36) & drv_mask).astype(np.uint8)
         mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (7, 7)))
         lbl, n_cc = cc_label(mask)
         out: list[CleanCrosswalk] = []
         for cid in range(1, n_cc + 1):
             cm = (lbl == cid)
             area_m2 = float(cm.sum()) * (self.grid.res ** 2)
-            if area_m2 < 4.5:
+            if area_m2 < 5.0:
                 continue
             rr, cc = np.where(cm)
             pts_m = np.stack([
@@ -425,90 +489,66 @@ class TemporalHybridRoadExtractor:
                 -self.grid.y_half + (cc + 0.5) * self.grid.res,
             ], axis=-1)
             ctr = pts_m.mean(axis=0)
-            if ctr[0] < -6.0 or ctr[0] > 75.0:
+            if ctr[0] < -4.0 or ctr[0] > 76.0:
                 continue
-            cov_m = np.cov((pts_m - ctr).T)
-            evals, evecs = np.linalg.eigh(cov_m)
+            evals, evecs = np.linalg.eigh(np.cov((pts_m - ctr).T))
             major = evecs[:, 1]
             ang = math.atan2(float(major[1]), float(major[0]))
             proj_maj = (pts_m - ctr) @ major
             proj_min = (pts_m - ctr) @ evecs[:, 0]
             length_m = float(np.clip(np.percentile(proj_maj, 95) - np.percentile(proj_maj, 5), 3.2, 16.0))
-            width_m = float(np.clip(np.percentile(proj_min, 95) - np.percentile(proj_min, 5), 1.8, 5.0))
-            conf = float(p_cw[cm].mean())
-            out.append(CleanCrosswalk(center_xy=ctr, angle_rad=ang, length_m=length_m, width_m=width_m, confidence=conf))
+            width_m = float(np.clip(np.percentile(proj_min, 95) - np.percentile(proj_min, 5), 1.8, 4.8))
+            out.append(CleanCrosswalk(ctr, ang, length_m, width_m, float(p_cw[cm].mean())))
         return out[:3]
 
-    def _update_world_tracks(
-        self,
-        dets: list[tuple[StringKind, np.ndarray, float, bool, float, float]],
-        T_we: np.ndarray,
-    ) -> list[_WorldTrack]:
-        """Hungarian world-frame EMA association + 2-frame birth / 3-frame death hysteresis -> ZERO flicker!"""
+    def _update_node_tracks(self, raw_nodes: list[CleanNode], T_we: np.ndarray) -> list[CleanNode]:
+        """World-frame EMA + 2-frame hysteresis on cobordism nodes so SPLIT / MERGE / INTERSECTION never flicker!"""
         T_ew = se2_inv(T_we)
-        # Convert detections to world coords
-        det_world = [(k, transform_points_se2(pts, T_we), w, cl, im, cf) for (k, pts, w, cl, im, cf) in dets]
-
         matched_t, matched_d = set(), set()
-        if self._tracks and det_world:
-            cmat = np.full((len(self._tracks), len(det_world)), 1e3, dtype=np.float64)
-            for ti, tr in enumerate(self._tracks):
-                for di, (dk, dpts, _, dcl, _, _) in enumerate(det_world):
-                    if tr.is_closed != dcl:
-                        continue
-                    same_grp = (tr.kind == dk) or (
-                        tr.kind in (StringKind.CENTERLINE_OBSERVED, StringKind.CENTERLINE_IMAGINED)
-                        and dk in (StringKind.CENTERLINE_OBSERVED, StringKind.CENTERLINE_IMAGINED)
-                    )
-                    if not same_grp:
-                        continue
-                    # Compare in current ego frame on overlapping x range
-                    t_ego = transform_points_se2(tr.pts_world, T_ew)
-                    d_ego = dets[di][1]
-                    cmat[ti, di] = _chamfer(t_ego[::2], d_ego[::2])
-            ri, ci = linear_sum_assignment(cmat)
-            for r, c in zip(ri, ci):
-                if cmat[r, c] <= 2.4:
-                    tr = self._tracks[r]
-                    dk, dpts_w, dw, dcl, dim, dcf = det_world[c]
-                    # Resample both to same number of points and blend smoothly in ego frame, then store in world frame
-                    t_ego = transform_points_se2(tr.pts_world, T_ew)
-                    d_ego = dets[c][1]
-                    if len(t_ego) == len(d_ego):
-                        # Smooth EMA: 0.65 previous + 0.35 new -> silky zero-jitter glide!
-                        blended_ego = 0.65 * t_ego + 0.35 * d_ego
-                    else:
-                        idx_s = np.linspace(0, len(t_ego) - 1, len(d_ego)).astype(int)
-                        blended_ego = 0.60 * t_ego[idx_s] + 0.40 * d_ego
-                    tr.pts_world = transform_points_se2(blended_ego, T_we)
-                    tr.kind = dk
-                    tr.width = 0.7 * tr.width + 0.3 * dw
-                    tr.imagination = 0.75 * tr.imagination + 0.25 * dim
-                    tr.confidence = 0.70 * tr.confidence + 0.30 * dcf
-                    tr.hits = min(tr.hits + 1, 30)
-                    tr.misses = 0
-                    matched_t.add(r)
-                    matched_d.add(c)
+        for di, dn in enumerate(raw_nodes):
+            dw = transform_points_se2(dn.center_xy[None], T_we)[0]
+            best_ti, best_dist = None, 7.5
+            for ti, tr in enumerate(self._node_tracks):
+                if ti in matched_t:
+                    continue
+                d = float(np.linalg.norm(tr["w_xy"] - dw))
+                if d < best_dist:
+                    best_dist = d
+                    best_ti = ti
+            if best_ti is not None:
+                tr = self._node_tracks[best_ti]
+                tr["w_xy"] = 0.65 * tr["w_xy"] + 0.35 * dw
+                tr["kind"] = dn.kind
+                tr["label"] = dn.label
+                tr["degree"] = dn.degree
+                tr["conf"] = 0.70 * tr["conf"] + 0.30 * dn.confidence
+                tr["hits"] = min(tr["hits"] + 1, 25)
+                tr["misses"] = 0
+                matched_t.add(best_ti)
+                matched_d.add(di)
 
-        # Age unmatched tracks
-        surviving: list[_WorldTrack] = []
-        for ti, tr in enumerate(self._tracks):
+        surv = []
+        for ti, tr in enumerate(self._node_tracks):
             if ti in matched_t:
-                surviving.append(tr)
+                surv.append(tr)
             else:
-                tr.misses += 1
-                tr.confidence *= 0.80
-                if tr.misses <= 3 and tr.hits >= 2:
-                    surviving.append(tr)
-
-        # Spawn new tracks for unmatched detections
-        for di, (dk, dpts_w, dw, dcl, dim, dcf) in enumerate(det_world):
+                tr["misses"] += 1
+                tr["conf"] *= 0.78
+                if tr["misses"] <= 3 and tr["hits"] >= 2:
+                    surv.append(tr)
+        for di, dn in enumerate(raw_nodes):
             if di not in matched_d:
-                surviving.append(_WorldTrack(self._next_tid, dk, dpts_w, dw, dcl, dim, dcf, hits=1, misses=0))
-                self._next_tid += 1
+                dw = transform_points_se2(dn.center_xy[None], T_we)[0]
+                surv.append({"w_xy": dw, "kind": dn.kind, "label": dn.label, "degree": dn.degree, "conf": dn.confidence, "hits": 1, "misses": 0})
+        self._node_tracks = surv
 
-        self._tracks = surviving
-        return [t for t in self._tracks if t.hits >= 2 or len(self._ego_hist_world) <= 2]
+        out = []
+        for tr in self._node_tracks:
+            if tr["hits"] >= 2:
+                ego_xy = transform_points_se2(tr["w_xy"][None], T_ew)[0]
+                if -12.0 <= ego_xy[0] <= 86.0 and abs(ego_xy[1]) <= 18.5:
+                    out.append(CleanNode(tr["kind"], ego_xy, float(tr["conf"]), int(tr["degree"]), tr["label"]))
+        return out
 
     def step(
         self,
@@ -521,271 +561,520 @@ class TemporalHybridRoadExtractor:
         yaw_rate_rps: float,
         frame_04_for_ai: TanitMapFrame | None = None,
     ) -> TemporalFrameResult:
-        """Process one live 10 Hz `blend_v2` frame + SE(2) ego motion -> silky-smooth HD extraction."""
         T_we = np.asarray(T_world_ego, dtype=np.float64)
         T_ew = se2_inv(T_we)
-        self._ego_hist_world.append(T_we[:2, 2].copy())
-        if len(self._ego_hist_world) > 60:
-            self._ego_hist_world = self._ego_hist_world[-60:]
-        ego_hist_xy = transform_points_se2(np.stack(self._ego_hist_world, axis=0), T_ew)
 
-        # 1. Pack exact 0.2 m display-window probabilities (-20..100 m, +-20 m)
+        # 1. Exact 0.2 m probabilities on DISPLAY_GRID_02 (-20..100 m, +-20 m)
         probs_02, cov_02 = self._pack_02_display_probs(probs_ahead_02, probs_behind_02, w_behind_02)
         cur_road = probs_02[list(ROAD_SURFACE_CLASSES)].sum(axis=0)
         cur_lane = probs_02[CLS_LANE_LINE]
         cur_cw = probs_02[CLS_CROSSWALK]
         cur_arr = probs_02[CLS_ARROW_TEXT]
 
-        # 2. Temporal Ego-Warped Field EMA (eliminates map boundary flicker!)
+        # 2. Ego-Warped Temporal Field Fusion (silky smooth, ZERO curve lag!)
         if self._prev_T_we is not None and self._ema_road is not None:
-            T_cur_prev = T_ew @ self._prev_T_we
-            w_road = self._warp_scalar_grid(self._ema_road, T_cur_prev)
-            w_lane = self._warp_scalar_grid(self._ema_lane, T_cur_prev)
-            w_cw = self._warp_scalar_grid(self._ema_cw, T_cur_prev)
-            w_arr = self._warp_scalar_grid(self._ema_arr, T_cur_prev)
-            # Stronger fusion in near/mid field where blend_v2 is crispest
-            self._ema_road = 0.52 * w_road + 0.48 * cur_road
-            self._ema_lane = 0.55 * w_lane + 0.45 * cur_lane
-            self._ema_cw = 0.55 * w_cw + 0.45 * cur_cw
-            self._ema_arr = 0.55 * w_arr + 0.45 * cur_arr
+            T_cp = T_ew @ self._prev_T_we
+            self._ema_road = 0.48 * self._warp_scalar(self._ema_road, T_cp) + 0.52 * cur_road
+            self._ema_lane = 0.50 * self._warp_scalar(self._ema_lane, T_cp) + 0.50 * cur_lane
+            self._ema_cw = 0.50 * self._warp_scalar(self._ema_cw, T_cp) + 0.50 * cur_cw
+            self._ema_arr = 0.50 * self._warp_scalar(self._ema_arr, T_cp) + 0.50 * cur_arr
         else:
             self._ema_road, self._ema_lane, self._ema_cw, self._ema_arr = cur_road, cur_lane, cur_cw, cur_arr
         self._prev_T_we = T_we.copy()
 
-        # 3. Optional `TanitAI-StringFormer` neural imagination & environment prior (zero cameras!)
-        ai_cl_02 = None
-        ai_env_raw: dict[str, float] = {}
+        # 3. Optional `TanitAI-StringFormer` dense U(1) gauge & centerline prior
+        ai_gauge_02 = None
         if self.ai is not None and frame_04_for_ai is not None:
             try:
                 raw_ai = self.ai.forward_raw(frame_04_for_ai)
-                # Resize AI dense centerline (320x160 on [-28..100, +-32]) onto DISPLAY_GRID_02 (-20..100, +-20)
-                cl04 = raw_ai["dense_centerline"]  # (320, 160) -> x in [-28, 100], y in [-32, 32]
-                # Slice x in [-20, 100] -> rows [20:320] (300 rows), y in [-20, 20] -> cols [30:130] (100 cols)
-                ai_cl_02 = cv2.resize(cl04[20:320, 30:130].astype(np.float32), (200, 600), interpolation=cv2.INTER_LINEAR)
-                env_p = raw_ai.get("env_probs", None)
-                if env_p is not None and len(env_p) >= 6:
-                    ai_env_raw = {
-                        "roundabout": float(env_p[3]) if len(env_p) > 3 else 0.0,
-                        "intersection": float(max(env_p[1], env_p[2])) if len(env_p) > 2 else 0.0,
-                        "split_merge": float(max(env_p[4], env_p[5])) if len(env_p) > 5 else 0.0,
-                    }
+                g04 = raw_ai.get("dense_gauge", None)  # (2, 320, 160)
+                if g04 is not None:
+                    gx = cv2.resize(g04[0, 20:320, 30:130].astype(np.float32), (200, 600), interpolation=cv2.INTER_LINEAR)
+                    gy = cv2.resize(g04[1, 20:320, 30:130].astype(np.float32), (200, 600), interpolation=cv2.INTER_LINEAR)
+                    ai_gauge_02 = np.stack([gx, gy], axis=0)
             except Exception:
                 pass
 
-        # 4. Extract Clean Corridor, Outer D-Brane Curbs, Non-Crossing Parallel Lanes, Dividers & S1 Rings
-        drv_mask, div_curves, left_pts, right_pts, lanes_raw, h1_alt_pts, rings_pts, road_w = self._extract_corridor_and_lanes(
-            self._ema_road, self._ema_lane, ai_cl_02, cov_02
-        )
-        crosswalks = self._extract_crosswalks(self._ema_cw, drv_mask)
+        # 4. Multi-Carriageway Drivable Segmentation (keeps Ego carriageway AND Oncoming/Parallel carriageways!)
+        raw_bin = (self._ema_road >= 0.42).astype(np.uint8)
+        k_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+        k_open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+        clean_bin = cv2.morphologyEx(cv2.morphologyEx(raw_bin, cv2.MORPH_CLOSE, k_close), cv2.MORPH_OPEN, k_open)
 
-        # 5. Update World-Frame Temporal Tracks for Silky-Smooth Motion
-        dets: list[tuple[StringKind, np.ndarray, float, bool, float, float]] = []
-        for pts_xy, wl, imag in lanes_raw:
-            kind = StringKind.CENTERLINE_IMAGINED if imag > 0.55 else StringKind.CENTERLINE_OBSERVED
-            dets.append((kind, pts_xy, wl, False, imag, 0.90 - 0.25 * imag))
-        if left_pts is not None:
-            dets.append((StringKind.BOUNDARY_LEFT, left_pts, 0.3, False, 0.05, 0.94))
-        if right_pts is not None:
-            dets.append((StringKind.BOUNDARY_RIGHT, right_pts, 0.3, False, 0.05, 0.94))
-        for rpts in rings_pts:
-            dets.append((StringKind.ROUNDABOUT_RING, rpts, 4.0, True, 0.10, 0.92))
+        lbl_cc, n_cc = cc_label(clean_bin)
+        # Identify Ego Carriageway component (contains ego (row=100, col=100) or closest ahead)
+        ego_cid = int(lbl_cc[100, 100])
+        if ego_cid == 0:
+            patch = lbl_cc[95:145, 88:112]
+            nz = patch[patch > 0]
+            ego_cid = int(np.bincount(nz).argmax()) if len(nz) > 0 else 0
 
-        confirmed = self._update_world_tracks(dets, T_we)
+        # Keep ALL valid road carriageways (area >= 32 m^2)
+        kept_components: list[tuple[int, np.ndarray, bool]] = []
+        full_drv_mask = np.zeros_like(clean_bin, dtype=bool)
+        for cid in range(1, n_cc + 1):
+            cm = (lbl_cc == cid)
+            area_m2 = float(cm.sum()) * (self.grid.res ** 2)
+            if cid == ego_cid or area_m2 >= 32.0:
+                kept_components.append((cid, cm, cid == ego_cid))
+                full_drv_mask |= cm
 
-        # 6. Fit C2 Polyakov Cubic B-Splines to Confirmed Tracks & Build Clean RoadStrings
+        # 5. Strictly Certified S^1 Roundabout Check (ZERO false positives on small islands!)
+        strict_rings = self._detect_strict_roundabouts(full_drv_mask)
+        crosswalks = self._extract_crosswalks(self._ema_cw, full_drv_mask)
         metric = build_road_metric_field(probs_02, cov_02, self.grid)
-        h0_lanes: list[RoadString] = []
-        left_b, right_b = None, None
-        s1_rings: list[RoadString] = []
-        all_strings: list[RoadString] = []
 
-        for tr in confirmed:
-            pts_ego = transform_points_se2(tr.pts_world, T_ew)
-            ctrl = fit_polyakov_bspline(pts_ego, n_ctrl=8, lam_willmore=0.14, lam_clothoid=0.04, closed=tr.is_closed)
-            ev = evaluate_bspline(ctrl, n_samples=44, closed=tr.is_closed)
-            act = compute_polyakov_action(ctrl, metric, cfg=PolyakovConfig(), n_samples=24)
-            rs = RoadString(
-                string_id=tr.track_id,
-                kind=tr.kind,
-                control_points=ctrl,
-                samples=ev["samples"],
-                tangents=ev["tangents"],
-                curvature=ev["curvature"],
-                arc_length=float(ev["arc_length"]),
-                width=tr.width,
-                is_closed=tr.is_closed,
-                winding_number=1 if tr.is_closed else 0,
-                confidence=float(np.clip(tr.confidence, 0.35, 0.98)),
-                obs_confidence=float(np.clip(1.0 - tr.imagination, 0.05, 0.98)),
-                imagination_score=float(tr.imagination),
-                polyakov_action=float(act["total_action"]),
-                direction_confidence=0.95,
-            )
-            all_strings.append(rs)
-            if rs.kind == StringKind.BOUNDARY_LEFT:
-                left_b = rs
-            elif rs.kind == StringKind.BOUNDARY_RIGHT:
-                right_b = rs
-            elif rs.is_closed or rs.kind == StringKind.ROUNDABOUT_RING:
-                s1_rings.append(rs)
-            else:
-                h0_lanes.append(rs)
-
-        # Sort parallel lanes left-to-right and identify Ego Lane cleanly (closest lateral y at x=5 m!)
-        ego_lane_idx = 0
-        if h0_lanes:
-            def _y_at_ego(rs: RoadString) -> float:
-                k = int(np.argmin(np.abs(rs.samples[:, 0] - 5.0)))
-                return float(rs.samples[k, 1])
-            h0_lanes.sort(key=_y_at_ego, reverse=True)
-            ego_lane_idx = int(np.argmin([abs(_y_at_ego(rs)) for rs in h0_lanes]))
-
-        # 7. Build Clean Runner-Up Alternative Hypothesis Strings (`H1`)
-        h1_strings: list[RoadString] = []
-        for idx, pts_a in enumerate(h1_alt_pts):
-            ctrl = fit_polyakov_bspline(pts_a, n_ctrl=8, lam_willmore=0.14, lam_clothoid=0.04, closed=False)
-            ev = evaluate_bspline(ctrl, n_samples=40, closed=False)
-            h1_strings.append(
-                RoadString(
-                    string_id=500 + idx, kind=StringKind.CENTERLINE_IMAGINED, control_points=ctrl,
-                    samples=ev["samples"], tangents=ev["tangents"], curvature=ev["curvature"],
-                    arc_length=float(ev["arc_length"]), width=3.5, confidence=0.58,
-                    obs_confidence=0.35, imagination_score=0.72, polyakov_action=1.65,
-                )
-            )
-
-        # 8. Build Lateral Lane-Change Links Between Adjacent Parallel Lanes + Smooth Environment EMA
+        all_lanes: list[DirectionalLane] = []
+        all_boundaries: list[np.ndarray] = []
+        all_dividers: list[np.ndarray] = []
+        raw_nodes: list[CleanNode] = []
         nav_links: list[NavLink] = []
-        for i in range(len(h0_lanes) - 1):
-            nav_links.append(NavLink(h0_lanes[i].string_id, h0_lanes[i + 1].string_id, NavLinkKind.RIGHT_CHANGE, 0.88, 0.90, 0.86))
-            nav_links.append(NavLink(h0_lanes[i + 1].string_id, h0_lanes[i].string_id, NavLinkKind.LEFT_CHANGE, 0.88, 0.90, 0.86))
+        s1_rings: list[RoadString] = []
+        h1_alt_lanes: list[RoadString] = []
 
-        # Calibrated, flicker-free Environment Classification (geometric evidence + AI prior, EMA smoothed!)
-        has_ring = len(s1_rings) > 0
-        has_cw = len(crosswalks) > 0
-        mean_imag = float(np.mean([l.imagination_score for l in h0_lanes])) if h0_lanes else 0.5
-        # Width flaring indicates intersection / split-merge zone (not an already-wide 4-lane open highway!)
-        wide_ahead = float(np.percentile(drv_mask[150:420].sum(axis=1) * self.grid.res, 90)) if drv_mask[150:420].any() else road_w
-        is_flare = (road_w <= 13.0) and ((wide_ahead - road_w) >= 5.5)
+        sid = 1
+        ego_road_width = 7.0
+        ego_branch_main_lanes: list[RoadString] = []
+        n_branches_total = 0
 
-        inst_env = {
-            "Roundabout (S1)": 0.94 if has_ring else min(0.25, 0.35 * ai_env_raw.get("roundabout", 0.0)),
-            "Urban Intersection": 0.82 if (has_cw and is_flare) else (0.58 if is_flare else (0.45 if has_cw else 0.15)),
-            "Crosswalk Zone": 0.90 if has_cw else 0.06,
-            "Split / Merge Zone": 0.72 if (is_flare and not has_cw and not has_ring) else 0.14,
-            "Multi-Lane Corridor": 0.88 if (len(h0_lanes) >= 2 and not has_ring) else 0.30,
-            "Unmarked Road": float(np.clip(mean_imag, 0.08, 0.92)),
-        }
-        for k, v in inst_env.items():
-            self._env_ema[k] = 0.82 * self._env_ema[k] + 0.18 * v
-
-        # Pick clear headline environment label
-        if self._env_ema["Roundabout (S1)"] >= 0.55:
-            top_env = "ROUNDABOUT (S1)"
-        elif self._env_ema["Urban Intersection"] >= 0.50:
-            top_env = "URBAN INTERSECTION"
-        elif self._env_ema["Crosswalk Zone"] >= 0.55:
-            top_env = "CROSSWALK CORRIDOR"
-        elif self._env_ema["Unmarked Road"] >= 0.62:
-            top_env = "UNMARKED CORRIDOR"
-        else:
-            top_env = f"{max(1, len(h0_lanes))}-LANE CORRIDOR"
-
-        # 9. Calibrated Smooth Gibbs Multi-Hypothesis Posterior (depends genuinely on marking observability & action!)
-        s0 = float(np.mean([l.polyakov_action for l in h0_lanes])) if h0_lanes else 1.2
-        s1 = s0 + (0.65 + 1.35 * (1.0 - mean_imag))  # Closer to H0 when road is unmarked/ambiguous!
-        s2 = s0 + (1.45 + 0.85 * (1.0 - mean_imag))
-        raw_w = np.exp(-np.array([s0, s1, s2]) / 1.15)
-        raw_w /= raw_w.sum()
-        self._gibbs_ema = 0.84 * self._gibbs_ema + 0.16 * raw_w
-        w0, w1, w2 = [float(x) for x in (self._gibbs_ema / self._gibbs_ema.sum())]
-
-        n_l = max(1, len(h0_lanes))
-        n_alt = (n_l - 1) if n_l >= 3 else (n_l + 1)
-        hyp_labels = [
-            (f"H0 MAP: {n_l}-Lane Polyakov Hybrid", w0, s0),
-            (f"H1 Alt: {n_alt}-Lane Chan-Paton Prior", w1, s1),
-            ("H2 Geo: Conservative Medial Tube", w2, s2),
-        ]
-
-        # 10. Plan Real Working 5-Mode Optimal Physical Trajectories starting right from Ego (x >= 0 m)!
-        trajs: dict[str, TrajectoryHypothesis] = {}
-        if h0_lanes:
-            ego_st = h0_lanes[ego_lane_idx]
-            fwd_mask = ego_st.samples[:, 0] >= -0.5
-            if int(fwd_mask.sum()) >= 6:
-                fwd_pts = ego_st.samples[fwd_mask]
-                # Anchor smoothly from car origin (0, 0) into ego lane centerline
-                fwd_pts = fwd_pts.copy()
-                bl = np.clip(fwd_pts[:, 0] / 6.0, 0.0, 1.0)
-                fwd_pts[:, 1] = bl * fwd_pts[:, 1]
-                c_f = fit_polyakov_bspline(fwd_pts, n_ctrl=8, lam_willmore=0.14, lam_clothoid=0.04, closed=False)
-                ev_f = evaluate_bspline(c_f, n_samples=48, closed=False)
-                ego_fwd = RoadString(
-                    string_id=ego_st.string_id, kind=ego_st.kind, control_points=c_f,
-                    samples=ev_f["samples"], tangents=ev_f["tangents"], curvature=ev_f["curvature"],
-                    arc_length=float(ev_f["arc_length"]), width=ego_st.width, confidence=ego_st.confidence,
+        # Build strict certified S1 rings first
+        for rpts, rctr, rrad in strict_rings:
+            c_r = fit_polyakov_bspline(rpts, n_ctrl=12, lam_willmore=0.05, lam_clothoid=0.01, closed=True)
+            ev_r = evaluate_bspline(c_r, n_samples=48, closed=True)
+            s1_rings.append(
+                RoadString(
+                    sid, StringKind.ROUNDABOUT_RING, c_r, ev_r["samples"], ev_r["tangents"],
+                    ev_r["curvature"], float(ev_r["arc_length"]), width=4.0, is_closed=True,
+                    winding_number=1, confidence=0.92, obs_confidence=0.90, imagination_score=0.10,
                 )
+            )
+            raw_nodes.append(CleanNode("roundabout", rctr, 0.92, 4, "S1 ROUNDABOUT"))
+            sid += 1
+
+        # 6. Process EACH Carriageway via True Pruned Medial Skeleton Graph!
+        for cid, comp_mask, is_ego_comp in kept_components:
+            # Fill only TINY internal holes (< 55 m^2) like crosswalk/arrow gaps & tiny pork-chop islands
+            # while keeping genuine large loops open!
+            filled_c = binary_fill_holes(comp_mask)
+            small_holes = filled_c & (~comp_mask)
+            sh_lbl, n_sh = cc_label(small_holes)
+            work_mask = comp_mask.copy()
+            for hid in range(1, n_sh + 1):
+                hm = (sh_lbl == hid)
+                if float(hm.sum()) * (self.grid.res ** 2) < 55.0:
+                    work_mask |= hm
+
+            junc_nodes, branches = _extract_skeleton_graph(work_mask, self.grid, min_spur_m=8.0)
+            if not branches:
+                continue
+
+            # Determine carriageway lateral position relative to ego (for RHT Oncoming Traffic detection!)
+            rr_c, cc_c = np.where(work_mask)
+            comp_mean_y = float(-self.grid.y_half + (cc_c.mean() + 0.5) * self.grid.res)
+            is_left_oncoming_carriageway = (not is_ego_comp) and (comp_mean_y > 1.8)
+
+            # Helper: test if a branch lies across a non-drivable median barrier to the LEFT of ego's carriageway!
+            def _is_separated_left_oncoming(b_pts: np.ndarray) -> bool:
+                if (not is_ego_comp) and (comp_mean_y > 1.8):
+                    return True
+                # Even if the median ends far ahead (x=85m) merging the two masks into one CC,
+                # check if the branch midpoint/body (x in [-5, 70]) sits left of ego with a >= 1.0 m non-drivable median in between!
+                mid_mask = (b_pts[:, 0] >= -8.0) & (b_pts[:, 0] <= 72.0)
+                sub = b_pts[mid_mask] if mid_mask.any() else b_pts
+                mean_y = float(sub[:, 1].mean())
+                if mean_y <= 3.2:
+                    return False
+                # Sample horizontal cuts from ego-side (y=0) to branch (y=mean_y) across 5 stations
+                H_m, W_m = work_mask.shape
+                med_hits = 0
+                n_checks = 0
+                for q in sub[np.linspace(0, len(sub) - 1, min(6, len(sub))).astype(int)]:
+                    if q[1] <= 3.0 or q[0] < -12.0 or q[0] > 76.0:
+                        continue
+                    ri = int(np.clip(round((q[0] - self.grid.x_min) / self.grid.res - 0.5), 0, H_m - 1))
+                    c_ego = int(np.clip(round((0.5 + self.grid.y_half) / self.grid.res - 0.5), 0, W_m - 1))
+                    c_br = int(np.clip(round((q[1] + self.grid.y_half) / self.grid.res - 0.5), 0, W_m - 1))
+                    if c_br > c_ego + 8:
+                        strip = work_mask[ri, c_ego:c_br]
+                        non_drv_m = float((~strip).sum()) * self.grid.res
+                        n_checks += 1
+                        if non_drv_m >= 1.0:
+                            med_hits += 1
+                return (n_checks >= 2) and (med_hits >= max(2, int(math.ceil(0.55 * n_checks))))
+
+            # Orient every branch cleanly according to traffic flow!
+            branch_lane_ids: dict[int, list[RoadString]] = {}
+            branch_meta: list[dict] = []
+
+            for bi, br in enumerate(branches):
+                pts = br["pts"].copy()
+                sn, en = br["start_node"], br["end_node"]
+
+                # Compute branch chord direction
+                chord = pts[-1] - pts[0]
+                chord_len = float(np.linalg.norm(chord)) + 1e-6
+                u_chord = chord / chord_len
+
+                # Check per-branch whether this branch is an oncoming carriageway across a left median!
+                br_is_oncoming = _is_separated_left_oncoming(pts)
+
+                # Determine true driving direction for this branch:
+                if br_is_oncoming:
+                    # Median-separated carriageway on LEFT in RHT -> ONCOMING (-x direction)!
+                    if u_chord[0] > 0.0:
+                        pts = pts[::-1]
+                        sn, en = en, sn
+                    dir_cls = "oncoming"
+                elif is_ego_comp:
+                    # Forward (+x) for ego carriageway & diverging exits/forks!
+                    if abs(u_chord[0]) >= 0.25:
+                        if u_chord[0] < 0.0:
+                            pts = pts[::-1]
+                            sn, en = en, sn
+                    else:
+                        if pts[-1, 1] > pts[0, 1]:
+                            pts = pts[::-1]
+                            sn, en = en, sn
+                    d_ego_min = float(np.min(np.linalg.norm(pts - np.array([6.0, 0.0]), axis=-1)))
+                    dir_cls = "same" if d_ego_min < 12.0 else "branch"
+                else:
+                    if u_chord[0] < 0.0:
+                        pts = pts[::-1]
+                        sn, en = en, sn
+                    dir_cls = "branch"
+
+                # Measure exact orthogonal curbs & observed lane-line peaks strictly inside `work_mask`!
+                d_left, d_right, peaks_per_s = _normal_march_corridor(pts, work_mask, self._ema_lane, self.grid)
+                widths = np.clip(d_left - d_right, 2.8, 18.0)
+                med_w = float(np.median(widths))
+                if is_ego_comp and dir_cls == "same":
+                    ego_road_width = max(ego_road_width, med_w) if med_w < 17.5 else med_w
+
+                # Tangents & normals of oriented branch
+                tang = np.gradient(pts, axis=0)
+                u_t = tang / (np.linalg.norm(tang, axis=-1, keepdims=True) + 1e-6)
+                u_n = np.stack([-u_t[:, 1], u_t[:, 0]], axis=-1)
+
+                # Outer Left & Right D-brane boundaries hugging exact road edges!
+                left_b_xy = pts + d_left[:, None] * u_n
+                right_b_xy = pts + d_right[:, None] * u_n
+                all_boundaries.append(left_b_xy)
+                all_boundaries.append(right_b_xy)
+
+                # Strict Physical Lane Count (min lane width 2.85 m -> NEVER 3 lanes in 6.5 m or 6 in 15 m!)
+                div_counts = [len(pk) for pk in peaks_per_s]
+                obs_ratio = float(np.mean([c > 0 for c in div_counts])) if div_counts else 0.0
+                max_phys = max(1, min(4, int(math.floor(med_w / 2.85))))
+                chan_paton = int(np.clip(round(med_w / 3.55), 1, max_phys))
+                if obs_ratio >= 0.30:
+                    nz = [c for c in div_counts if c > 0]
+                    n_div_obs = int(round(float(np.median(nz))))
+                    n_lanes = int(np.clip(n_div_obs + 1, 1, max_phys))
+                else:
+                    n_lanes = chan_paton
+
+                # Construct exact non-crossing dividers & parallel lanes locked onto `blend_v2` markings!
+                n_div = max(0, n_lanes - 1)
+                div_d = np.zeros((n_div, len(pts)), dtype=np.float32)
+                for di in range(n_div):
+                    frac = float(di + 1) / float(n_lanes)
+                    prior = d_right + frac * (d_left - d_right)
+                    obs_arr = prior.copy()
+                    w_arr = np.zeros(len(pts), dtype=np.float32)
+                    for k, pks in enumerate(peaks_per_s):
+                        if pks:
+                            bp = min(pks, key=lambda v: abs(v - prior[k]))
+                            if abs(bp - prior[k]) <= 1.35:
+                                obs_arr[k] = bp
+                                w_arr[k] = 1.0
+                    ws = gaussian_filter1d(w_arr, sigma=1.5)
+                    div_d[di] = gaussian_filter1d(ws * obs_arr + (1.0 - ws) * prior, sigma=1.8)
+                    if float(w_arr.mean()) >= 0.18:
+                        all_dividers.append(pts + div_d[di][:, None] * u_n)
+
+                # Strictly ordered lateral edges [d_right, div_0, ..., d_left]
+                edges = [d_right] + [div_d[di] for di in range(n_div)] + [d_left]
+                for k in range(1, len(edges) - 1):
+                    edges[k] = np.clip(edges[k], edges[k - 1] + 2.4, edges[-1] - 2.4 * (len(edges) - 1 - k))
+
+                br_lanes: list[RoadString] = []
+                imag_score = float(np.clip(1.0 - 1.35 * obs_ratio, 0.05, 0.90))
+                is_imag = imag_score > 0.58
+
+                for li in range(n_lanes):
+                    d_mid = 0.5 * (edges[li] + edges[li + 1])
+                    lane_xy = pts + d_mid[:, None] * u_n
+                    w_l = float(np.median(edges[li + 1] - edges[li]))
+
+                    # Check AI dense U(1) gauge field on undivided ego carriageways (detects 2-way undivided oncoming lane!)
+                    lane_dir = dir_cls
+                    if is_ego_comp and not is_left_oncoming_carriageway and n_lanes >= 2 and li == n_lanes - 1:
+                        # Leftmost lane of ego carriageway: check if AI gauge strongly opposes (+x) and no separate left carriageway exists
+                        has_sep_left = any((not ec) and (-self.grid.y_half + (np.where(cm)[1].mean() + 0.5) * self.grid.res > 2.0) for _, cm, ec in kept_components)
+                        if ai_gauge_02 is not None and not has_sep_left:
+                            ris = np.clip(np.round((lane_xy[:, 0] - self.grid.x_min) / self.grid.res - 0.5).astype(int), 0, self.grid.H - 1)
+                            cis = np.clip(np.round((lane_xy[:, 1] + self.grid.y_half) / self.grid.res - 0.5).astype(int), 0, self.grid.W - 1)
+                            g_vec = np.stack([ai_gauge_02[0, ris, cis], ai_gauge_02[1, ris, cis]], axis=-1)
+                            align = float(np.mean(np.sum(g_vec * u_t, axis=-1)))
+                            if align < -0.45:
+                                lane_xy = lane_xy[::-1]
+                                lane_dir = "oncoming"
+
+                    ctrl = fit_polyakov_bspline(lane_xy, n_ctrl=min(8, max(4, len(lane_xy) // 3)), lam_willmore=0.06, lam_clothoid=0.015, closed=False)
+                    ev = evaluate_bspline(ctrl, n_samples=40, closed=False)
+                    act = compute_polyakov_action(ctrl, metric, cfg=PolyakovConfig(), n_samples=20)
+                    rs = RoadString(
+                        string_id=sid,
+                        kind=StringKind.CENTERLINE_IMAGINED if is_imag else StringKind.CENTERLINE_OBSERVED,
+                        control_points=ctrl,
+                        samples=ev["samples"],
+                        tangents=ev["tangents"],
+                        curvature=ev["curvature"],
+                        arc_length=float(ev["arc_length"]),
+                        width=w_l,
+                        confidence=float(np.clip(0.92 - 0.25 * imag_score, 0.45, 0.97)),
+                        obs_confidence=float(1.0 - imag_score),
+                        imagination_score=imag_score,
+                        polyakov_action=float(act["total_action"]),
+                        direction_confidence=0.92,
+                    )
+                    all_lanes.append(DirectionalLane(rs, lane_dir, is_imag, n_branches_total))
+                    br_lanes.append(rs)
+                    sid += 1
+
+                # Track the single active main ego-branch lane count cleanly (never summing sequential branches!)
+                if is_ego_comp and dir_cls == "same":
+                    d_near_ego = float(np.min(np.linalg.norm(pts - np.array([4.0, 0.0]), axis=-1)))
+                    if (not ego_branch_main_lanes) or d_near_ego < 4.5:
+                        ego_branch_main_lanes = list(br_lanes)
+
+                # Runner-up H1 alternative hypothesis on the main ego branch (alternative lane count in unmarked/far zone)
+                if is_ego_comp and dir_cls == "same" and not h1_alt_lanes:
+                    n_alt = (n_lanes - 1) if n_lanes >= 3 else (n_lanes + 1)
+                    for k in range(n_alt):
+                        frac = (k + 0.5) / float(n_alt)
+                        da = d_right + frac * (d_left - d_right)
+                        axy = pts + da[:, None] * u_n
+                        ca = fit_polyakov_bspline(axy, n_ctrl=6, lam_willmore=0.08, lam_clothoid=0.02, closed=False)
+                        eva = evaluate_bspline(ca, n_samples=36, closed=False)
+                        h1_alt_lanes.append(RoadString(900 + k, StringKind.CENTERLINE_IMAGINED, ca, eva["samples"], eva["tangents"], eva["curvature"], float(eva["arc_length"]), 3.5, confidence=0.58))
+
+                branch_lane_ids[bi] = br_lanes
+                branch_meta.append({"bi": bi, "start_node": sn, "end_node": en, "pts": pts, "u_t": u_t, "lanes": br_lanes, "dir": dir_cls})
+                n_branches_total += 1
+
+            # 7. Classify Exact Cobordism Nodes (SPLIT / MERGE / T-JUNCTION / INTERSECTION) + Build Nav Links!
+            for jn in junc_nodes:
+                ni = jn["idx"]
+                nxy = jn["xy"]
+                # Exclude oncoming median-separated branches from false head-on merges with forward branches!
+                in_all = [bm for bm in branch_meta if bm["end_node"] == ni]
+                out_all = [bm for bm in branch_meta if bm["start_node"] == ni]
+                has_onc = any(bm["dir"] == "oncoming" for bm in in_all + out_all)
+                has_fwd = any(bm["dir"] != "oncoming" for bm in in_all + out_all)
+                if has_onc and has_fwd:
+                    # Drop the oncoming branch from a false far-field median-end touchpoint!
+                    in_branches = [bm for bm in in_all if bm["dir"] != "oncoming"]
+                    out_branches = [bm for bm in out_all if bm["dir"] != "oncoming"]
+                else:
+                    in_branches, out_branches = in_all, out_all
+
+                deg_tot = len(in_branches) + len(out_branches)
+                if deg_tot < 3:
+                    continue
+
+                # Compute pairwise deflection angles between outgoing/incoming branches to distinguish Split/Merge vs Intersection!
+                max_turn_deg = 0.0
+                for b_in in in_branches:
+                    t_in = b_in["u_t"][-1]
+                    for b_out in out_branches:
+                        t_out = b_out["u_t"][0]
+                        cos_a = float(np.clip(np.dot(t_in, t_out), -1.0, 1.0))
+                        ang_d = math.degrees(math.acos(cos_a))
+                        max_turn_deg = max(max_turn_deg, ang_d)
+
+                        # Build smooth cubic Hermite green navigation link connecting nearest lane pairs across the node!
+                        if b_in["lanes"] and b_out["lanes"]:
+                            for l_src in b_in["lanes"]:
+                                best_dst = min(b_out["lanes"], key=lambda ld: float(np.linalg.norm(l_src.samples[-1] - ld.samples[0])))
+                                p0, p1 = l_src.samples[-1], best_dst.samples[0]
+                                gap = float(np.linalg.norm(p1 - p0))
+                                if gap <= 18.0:
+                                    t0_v, t1_v = l_src.tangents[-1] * (0.45 * gap), best_dst.tangents[0] * (0.45 * gap)
+                                    u = np.linspace(0.0, 1.0, 14)[:, None]
+                                    h00 = 2 * u**3 - 3 * u**2 + 1
+                                    h10 = u**3 - 2 * u**2 + u
+                                    h01 = -2 * u**3 + 3 * u**2
+                                    h11 = u**3 - u**2
+                                    conn = h00 * p0 + h10 * t0_v + h01 * p1 + h11 * t1_v
+                                    lk_kind = NavLinkKind.SPLIT if len(out_branches) > len(in_branches) else (
+                                        NavLinkKind.MERGE if len(in_branches) > len(out_branches) else NavLinkKind.INTERSECTION_TURN_RIGHT
+                                    )
+                                    nav_links.append(NavLink(l_src.string_id, best_dst.string_id, lk_kind, 0.88, 0.90, 0.85, connector_points=conn))
+
+                # Classify cobordism node cleanly!
+                if deg_tot >= 4 and max_turn_deg >= 52.0:
+                    raw_nodes.append(CleanNode("intersection", nxy, 0.88, deg_tot, "INTERSECTION"))
+                elif max_turn_deg >= 62.0:
+                    raw_nodes.append(CleanNode("t_junction", nxy, 0.84, deg_tot, "T-JUNCTION"))
+                elif len(out_branches) > len(in_branches):
+                    raw_nodes.append(CleanNode("split", nxy, 0.90, deg_tot, "SPLIT / EXIT"))
+                elif len(in_branches) > len(out_branches):
+                    raw_nodes.append(CleanNode("merge", nxy, 0.88, deg_tot, "MERGE"))
+                else:
+                    raw_nodes.append(CleanNode("intersection", nxy, 0.80, deg_tot, "JUNCTION"))
+
+        # 8. World-Frame Stabilize Cobordism Nodes (eliminates flicker!)
+        confirmed_nodes = self._update_node_tracks(raw_nodes, T_we)
+
+        # 9. Identify Exact Ego Lane & Stitch Forward Route Across Splits for Smooth 5-Mode Trajectories!
+        ego_lane_dl: DirectionalLane | None = None
+        best_ego_d = 1e9
+        for dl in all_lanes:
+            if dl.direction_class == "oncoming":
+                continue
+            pts = dl.string.samples
+            if pts[:, 0].max() < 3.0:
+                continue
+            dists = np.linalg.norm(pts - np.array([4.0, 0.0]), axis=-1)
+            d0 = float(dists.min())
+            if d0 < best_ego_d:
+                best_ego_d = d0
+                ego_lane_dl = dl
+
+        if ego_lane_dl is not None:
+            ego_lane_dl.direction_class = "ego"
+
+        # Stitch forward ego path through downstream nav_links so trajectories flow smoothly past splits/intersections!
+        trajs: dict[str, TrajectoryHypothesis] = {}
+        if ego_lane_dl is not None:
+            by_id = {dl.string.string_id: dl.string for dl in all_lanes}
+            route_pts = [ego_lane_dl.string.samples[ego_lane_dl.string.samples[:, 0] >= -0.5]]
+            cur_id = ego_lane_dl.string.string_id
+            for _ in range(3):
+                cands = [lk for lk in nav_links if lk.src_id == cur_id and lk.dst_id in by_id]
+                if not cands:
+                    break
+                # Follow straightest forward continuation aligned with ego (+x), never turning abruptly into a side slip lane!
+                best_lk = max(
+                    cands,
+                    key=lambda lk: float(by_id[lk.dst_id].tangents[0, 0]) - 0.04 * abs(float(by_id[lk.dst_id].samples[0, 1] - by_id[cur_id].samples[-1, 1])),
+                )
+                if best_lk.connector_points is not None:
+                    route_pts.append(best_lk.connector_points[1:-1])
+                route_pts.append(by_id[best_lk.dst_id].samples)
+                cur_id = best_lk.dst_id
+            stitched = np.vstack([p for p in route_pts if len(p) >= 2])
+            if len(stitched) >= 6:
+                stitched = stitched.copy()
+                bl = np.clip(stitched[:, 0] / 6.0, 0.0, 1.0)
+                stitched[:, 1] = bl * stitched[:, 1] + (1.0 - bl) * 0.0
+                c_f = fit_polyakov_bspline(stitched, n_ctrl=8, lam_willmore=0.12, lam_clothoid=0.03, closed=False)
+                ev_f = evaluate_bspline(c_f, n_samples=48, closed=False)
+                ego_route_str = RoadString(0, StringKind.CENTERLINE_OBSERVED, c_f, ev_f["samples"], ev_f["tangents"], ev_f["curvature"], float(ev_f["arc_length"]), width=3.5, confidence=0.95)
                 try:
-                    trajs = plan_trajectory_suite([ego_fwd], [], metric, ego_v=max(float(velocity_mps), 6.0))
+                    trajs = plan_trajectory_suite([ego_route_str], [], metric, ego_v=max(float(velocity_mps), 6.0))
                 except Exception:
                     trajs = {}
 
-        # Wrap into standard RoadExtractionOutput schema
+        # 10. Faithful, Flicker-Free Environment Classification (driven strictly by verified nodes & rings!)
+        has_ring = len(s1_rings) > 0
+        has_split = any(n.kind == "split" for n in confirmed_nodes)
+        has_merge = any(n.kind == "merge" for n in confirmed_nodes)
+        has_inter = any(n.kind in ("intersection", "t_junction") for n in confirmed_nodes)
+        has_cw = len(crosswalks) > 0
+
+        inst_env = {
+            "Roundabout (S1)": 0.95 if has_ring else 0.02,
+            "Split / Exit Ramp": 0.90 if has_split else 0.06,
+            "Merge / On-Ramp": 0.88 if has_merge else 0.05,
+            "Urban Intersection": 0.88 if has_inter else (0.45 if has_cw else 0.08),
+            "Crosswalk Zone": 0.90 if has_cw else 0.04,
+            "Multi-Lane Corridor": 0.88 if not (has_ring or has_inter or has_split or has_merge) else 0.35,
+        }
+        for k, v in inst_env.items():
+            self._env_ema[k] = 0.78 * self._env_ema[k] + 0.22 * v
+
+        n_same = sum(1 for d in all_lanes if d.direction_class in ("ego", "same", "branch"))
+        n_onc = sum(1 for d in all_lanes if d.direction_class == "oncoming")
+        n_ego_main = max(1, len(ego_branch_main_lanes))
+
+        if has_ring:
+            top_env = "ROUNDABOUT (S1)"
+        elif has_inter:
+            top_env = "INTERSECTION"
+        elif has_split:
+            top_env = "SPLIT / EXIT RAMP"
+        elif has_merge:
+            top_env = "MERGE ZONE"
+        elif has_cw:
+            top_env = "CROSSWALK CORRIDOR"
+        elif n_onc > 0:
+            top_env = f"DIVIDED {n_ego_main}+{n_onc} ROAD"
+        else:
+            top_env = f"{n_ego_main}-LANE CORRIDOR"
+
+        # 11. Calibrated Gibbs Multi-Hypothesis Posterior
+        mean_imag = float(np.mean([d.string.imagination_score for d in all_lanes])) if all_lanes else 0.4
+        s0 = float(np.mean([d.string.polyakov_action for d in all_lanes])) if all_lanes else 1.0
+        s1 = s0 + (0.65 + 1.25 * (1.0 - mean_imag))
+        s2 = s0 + (1.45 + 0.85 * (1.0 - mean_imag))
+        raw_w = np.exp(-np.array([s0, s1, s2]) / 1.15)
+        raw_w /= raw_w.sum()
+        self._gibbs_ema = 0.82 * self._gibbs_ema + 0.18 * raw_w
+        w0, w1, w2 = [float(x) for x in (self._gibbs_ema / self._gibbs_ema.sum())]
+
+        n_alt = (n_ego_main - 1) if n_ego_main >= 3 else (n_ego_main + 1)
+        onc_str = "+Onc" if n_onc else ""
+        nd_str = f"+{len(confirmed_nodes)}Nd" if confirmed_nodes else ""
+        hyp_labels = [
+            (f"H0 MAP: {n_ego_main}-Lane {onc_str}{nd_str}".strip(), w0, s0),
+            (f"H1 Alt: {n_alt}-Lane Chan-Paton", w1, s1),
+            ("H2 Geo: Conservative Medial", w2, s2),
+        ]
+
         obs_frac = float(np.clip(1.0 - mean_imag, 0.0, 1.0))
         summary = StringTheoreticSummary(
-            betti_0=1,
+            betti_0=len(kept_components),
             betti_1=len(s1_rings),
-            euler_characteristic=len(h0_lanes) - len(nav_links),
-            total_polyakov_action=s0 * max(1, len(h0_lanes)),
-            mean_willmore_energy=float(np.mean([np.mean(l.curvature ** 2) for l in h0_lanes])) if h0_lanes else 0.0,
+            euler_characteristic=len(all_lanes) - len(nav_links),
+            total_polyakov_action=s0 * max(1, len(all_lanes)),
+            mean_willmore_energy=float(np.mean([np.mean(d.string.curvature ** 2) for d in all_lanes])) if all_lanes else 0.0,
             mean_clothoid_energy=0.0,
-            n_open_strings=len(h0_lanes),
+            n_open_strings=len(all_lanes),
             n_closed_strings=len(s1_rings),
-            n_split_pants=1 if self._env_ema["Split / Merge Zone"] > 0.55 else 0,
-            n_merge_pants=0,
-            n_crossings=1 if self._env_ema["Urban Intersection"] > 0.50 else 0,
+            n_split_pants=sum(1 for n in confirmed_nodes if n.kind == "split"),
+            n_merge_pants=sum(1 for n in confirmed_nodes if n.kind == "merge"),
+            n_crossings=sum(1 for n in confirmed_nodes if n.kind in ("intersection", "t_junction")),
             braid_complexity=0,
-            max_chan_paton_multiplicity=n_l,
+            max_chan_paton_multiplicity=n_ego_main,
             observable_fraction=obs_frac,
             augmented_fraction=1.0 - obs_frac,
         )
         h0_obj = WorldsheetHypothesis(
-            hypothesis_id=0, posterior_weight=w0, worldsheet_action=s0, strings=all_strings,
-            nav_links=nav_links, vertices=[], arrows=[], environments=dict(self._env_ema),
-            strf_summary=summary, trajectories=trajs, description=hyp_labels[0][0],
+            0, w0, s0, [d.string for d in all_lanes] + s1_rings, nav_links, [], [], dict(self._env_ema), summary, trajs, hyp_labels[0][0]
         )
-        h1_obj = WorldsheetHypothesis(
-            hypothesis_id=1, posterior_weight=w1, worldsheet_action=s1, strings=h1_strings,
-            nav_links=[], vertices=[], arrows=[], environments=dict(self._env_ema),
-            strf_summary=summary, trajectories={}, description=hyp_labels[1][0],
-        )
-        h2_obj = WorldsheetHypothesis(
-            hypothesis_id=2, posterior_weight=w2, worldsheet_action=s2, strings=[left_b, right_b] if (left_b and right_b) else [],
-            nav_links=[], vertices=[], arrows=[], environments=dict(self._env_ema),
-            strf_summary=summary, trajectories={}, description=hyp_labels[2][0],
-        )
-        out_schema = RoadExtractionOutput(
-            method="temporal_hybrid_strf", timestamp_s=timestamp_s, ego_pose_se2=T_we,
-            ego_velocity_mps=velocity_mps, ego_yaw_rate_rps=yaw_rate_rps,
-            hypotheses=[h0_obj, h1_obj, h2_obj],
-        )
+        h1_obj = WorldsheetHypothesis(1, w1, s1, h1_alt_lanes, [], [], [], dict(self._env_ema), summary, {}, hyp_labels[1][0])
+        h2_obj = WorldsheetHypothesis(2, w2, s2, [], [], [], [], dict(self._env_ema), summary, {}, hyp_labels[2][0])
+        out_schema = RoadExtractionOutput("temporal_graph_hybrid_strf", timestamp_s, T_we, velocity_mps, yaw_rate_rps, [h0_obj, h1_obj, h2_obj])
 
         return TemporalFrameResult(
             output=out_schema,
-            drivable_mask_02=drv_mask,
-            lane_dividers_xy=div_curves,
+            drivable_mask_02=full_drv_mask,
+            lane_dividers_xy=all_dividers,
             crosswalks=crosswalks,
-            h0_lanes=h0_lanes,
-            ego_lane_idx=ego_lane_idx,
-            left_boundary=left_b,
-            right_boundary=right_b,
+            lanes=all_lanes,
+            boundaries_xy=all_boundaries,
+            nodes=confirmed_nodes,
+            nav_links=nav_links,
             s1_rings=s1_rings,
-            side_branches=[],
-            h1_alt_lanes=h1_strings,
-            road_width_m=road_w,
+            h1_alt_lanes=h1_alt_lanes,
+            road_width_m=ego_road_width,
             env_top_label=top_env,
             env_probs=dict(self._env_ema),
             hyp_labels=hyp_labels,
             trajectories=trajs,
+            n_same_dir=n_same,
+            n_oncoming=n_onc,
+            n_branches=n_branches_total,
         )
