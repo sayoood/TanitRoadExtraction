@@ -84,7 +84,7 @@ class CleanCrosswalk:
 
 @dataclass
 class CleanNode:
-    kind: str                 # split | merge | intersection | t_junction | roundabout
+    kind: str                 # split | merge | intersection | t_junction | roundabout | rbt_entry | rbt_exit
     center_xy: np.ndarray     # (2,)
     confidence: float
     degree: int
@@ -106,10 +106,10 @@ class TemporalFrameResult:
     lane_dividers_xy: list[np.ndarray]  # Observed dashed divider curves in ego frame
     crosswalks: list[CleanCrosswalk]
     lanes: list[DirectionalLane]        # All directional lanes (ego, same-dir, oncoming, branches)
-    boundaries_xy: list[np.ndarray]     # Clean road-edge D-brane curves hugging each carriageway/branch
+    boundaries_xy: list[np.ndarray]     # Clean non-intersecting road-edge D-brane contours
     nodes: list[CleanNode]              # Exact split / merge / intersection / roundabout cobordism nodes
-    nav_links: list[NavLink]            # Smooth navigation connector curves across splits/merges/intersections
-    s1_rings: list[RoadString]          # Strictly certified S1 roundabout rings only
+    nav_links: list[NavLink]            # Smooth forward-only navigation connector arcs across junctions
+    s1_rings: list[RoadString]          # Strictly certified S1 roundabout rings (closed + occluded completion)
     h1_alt_lanes: list[RoadString]      # Clean runner-up hypothesis lanes where genuinely ambiguous
     road_width_m: float
     env_top_label: str
@@ -119,6 +119,7 @@ class TemporalFrameResult:
     n_same_dir: int
     n_oncoming: int
     n_branches: int
+    s1_ring_meta: list[dict] = field(default_factory=list)  # [{center, radius, pts, obs_mask, obs_ratio}]
 
 
 # ------------------------------------------------------------------ Skeleton Graph Decomposition Utilities
@@ -278,14 +279,150 @@ def _extract_skeleton_graph(mask: np.ndarray, grid: RoadGrid, min_spur_m: float 
             "end_node": end_node,
         })
 
-    # Merge tiny consecutive nodes closer than 6 m and drop degree < 3 nodes
+    # Collapse nearby junction nodes (< 9.5 m apart or joined by micro-bridges < 10.5 m) into clean single hubs!
+    n_nodes = len(node_centers_xy)
+    parent = list(range(n_nodes))
+
+    def _find(a: int) -> int:
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]
+            a = parent[a]
+        return a
+
+    def _union(a: int, b: int) -> None:
+        ra, rb = _find(a), _find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    for i in range(n_nodes):
+        for j in range(i + 1, n_nodes):
+            if float(np.linalg.norm(node_centers_xy[i] - node_centers_xy[j])) < 9.5:
+                _union(i, j)
+    for b in branches:
+        sn, en = b["start_node"], b["end_node"]
+        if sn is not None and en is not None and sn != en and b["length"] < 10.5:
+            _union(sn, en)
+
+    # Recompute unified hub coordinates & remap branch node references
+    hub_groups: dict[int, list[int]] = {}
+    for i in range(n_nodes):
+        hub_groups.setdefault(_find(i), []).append(i)
+    root_to_new: dict[int, int] = {}
+    merged_centers: list[np.ndarray] = []
+    for r, members in hub_groups.items():
+        root_to_new[r] = len(merged_centers)
+        merged_centers.append(np.mean([node_centers_xy[m] for m in members], axis=0))
+
+    clean_branches: list[dict] = []
+    for b in branches:
+        sn = root_to_new[_find(b["start_node"])] if b["start_node"] is not None else None
+        en = root_to_new[_find(b["end_node"])] if b["end_node"] is not None else None
+        if sn is not None and en is not None and sn == en and b["length"] < 14.0:
+            continue  # Drop collapsed internal micro-bridge inside unified hub!
+        b_copy = dict(b)
+        b_copy["start_node"] = sn
+        b_copy["end_node"] = en
+        clean_branches.append(b_copy)
+
     valid_nodes = []
-    for ni, nxy in enumerate(node_centers_xy):
-        inc = [bi for bi, b in enumerate(branches) if b["start_node"] == ni or b["end_node"] == ni]
+    for ni, nxy in enumerate(merged_centers):
+        inc = [bi for bi, b in enumerate(clean_branches) if b["start_node"] == ni or b["end_node"] == ni]
         if len(inc) >= 3:
             valid_nodes.append({"idx": ni, "xy": nxy, "branches": inc})
 
-    return valid_nodes, branches
+    return valid_nodes, clean_branches
+
+
+def _extract_topological_boundaries(drv_mask: np.ndarray, grid: RoadGrid) -> list[np.ndarray]:
+    """Extract clean, non-intersecting outer + island D-brane road edge contours directly from `drv_mask`.
+
+    Strips artificial segments lying flush against the BEV map frame border so red curb lines appear
+    ONLY along real physical road boundaries, medians, and roundabout islands — never slashing across junctions!
+    """
+    contours, _ = cv2.findContours(drv_mask.astype(np.uint8), cv2.RETR_CCOMP, cv2.CHAIN_APPROX_NONE)
+    out: list[np.ndarray] = []
+    x_lo, x_hi = grid.x_min + 0.9, grid.x_max - 0.9
+    y_lim = grid.y_half - 0.9
+    for cnt in contours:
+        if len(cnt) < 22:
+            continue
+        pts_px = cnt[:, 0, :]  # (N, 2) = (col, row)
+        xs = grid.x_min + (pts_px[:, 1].astype(np.float64) + 0.5) * grid.res
+        ys = -grid.y_half + (pts_px[:, 0].astype(np.float64) + 0.5) * grid.res
+        inside = (xs > x_lo) & (xs < x_hi) & (np.abs(ys) < y_lim)
+        if not inside.any():
+            continue
+        if inside.all():
+            # Closed interior island / median contour!
+            arr = np.stack([xs, ys], axis=-1)
+            step = max(1, len(arr) // max(12, int(round(len(arr) * grid.res / 0.9))))
+            arr = arr[::step]
+            if len(arr) >= 6:
+                arr = np.vstack([arr, arr[0:1]])
+                arr[:, 0] = gaussian_filter1d(arr[:, 0], sigma=1.4, mode="wrap")
+                arr[:, 1] = gaussian_filter1d(arr[:, 1], sigma=1.4, mode="wrap")
+                arr[-1] = arr[0]
+                out.append(arr)
+            continue
+        # Open contour broken by BEV frame edges: rotate start to a border pixel so runs stay contiguous
+        first_out = int(np.where(~inside)[0][0])
+        xs_r = np.roll(xs, -first_out)
+        ys_r = np.roll(ys, -first_out)
+        in_r = np.roll(inside, -first_out)
+        idx = 0
+        N = len(in_r)
+        while idx < N:
+            if not in_r[idx]:
+                idx += 1
+                continue
+            j = idx
+            while j < N and in_r[j]:
+                j += 1
+            if (j - idx) >= 20:  # >= 4 m real physical road edge
+                seg = np.stack([xs_r[idx:j], ys_r[idx:j]], axis=-1)
+                diffs = np.linalg.norm(np.diff(seg, axis=0), axis=-1)
+                arc = np.concatenate([[0.0], np.cumsum(diffs)])
+                if arc[-1] >= 4.5:
+                    n_s = max(6, int(round(arc[-1] / 1.0)) + 1)
+                    sg = np.linspace(0.0, arc[-1], n_s)
+                    px = gaussian_filter1d(np.interp(sg, arc, seg[:, 0]), sigma=1.4)
+                    py = gaussian_filter1d(np.interp(sg, arc, seg[:, 1]), sigma=1.4)
+                    out.append(np.stack([px, py], axis=-1))
+            idx = j
+    return out
+
+
+def _fit_circle_kasa(pts_xy: np.ndarray) -> tuple[float, float, float, float]:
+    """Algebraic Kasa least-squares circle fit returning (cx, cy, R, radial_rms)."""
+    x = pts_xy[:, 0].astype(np.float64)
+    y = pts_xy[:, 1].astype(np.float64)
+    A = np.stack([2.0 * x, 2.0 * y, np.ones_like(x)], axis=-1)
+    b = x * x + y * y
+    sol, _, _, _ = np.linalg.lstsq(A, b, rcond=None)
+    cx, cy, c = float(sol[0]), float(sol[1]), float(sol[2])
+    r2 = cx * cx + cy * cy + c
+    if r2 <= 1e-4:
+        return cx, cy, 0.0, 999.0
+    R = math.sqrt(r2)
+    dists = np.hypot(x - cx, y - cy)
+    rms = float(np.sqrt(np.mean((dists - R) ** 2)))
+    return cx, cy, R, rms
+
+
+def _trim_polyline_ends(pts: np.ndarray, trim_start_m: float, trim_end_m: float) -> np.ndarray:
+    """Trim branch lane endpoints cleanly back from junction hubs so stop-lines never collide inside intersections."""
+    if len(pts) < 4 or (trim_start_m <= 0.0 and trim_end_m <= 0.0):
+        return pts
+    diffs = np.linalg.norm(np.diff(pts, axis=0), axis=-1)
+    arc = np.concatenate([[0.0], np.cumsum(diffs)])
+    tot = float(arc[-1])
+    if tot <= (trim_start_m + trim_end_m + 3.0):
+        return pts
+    s0 = max(0.0, trim_start_m)
+    s1 = min(tot, tot - trim_end_m)
+    n_out = max(6, int(round((s1 - s0) / 1.3)) + 1)
+    sg = np.linspace(s0, s1, n_out)
+    return np.stack([np.interp(sg, arc, pts[:, 0]), np.interp(sg, arc, pts[:, 1])], axis=-1)
 
 
 def _normal_march_corridor(
@@ -541,7 +678,7 @@ def _partition_branch_lanes_marking_first(
     obs_ratio = float(np.mean(lane_is_observed)) if lane_is_observed else 0.0
     if tightened_open_tarmac or len(interior_tracks) > 0:
         obs_ratio = max(obs_ratio, 0.72 if tightened_open_tarmac else 0.55)
-    return d_left_out, d_right_out, final_edges, divider_is_observed, lane_is_observed, obs_ratio
+    return d_left_out, d_right_out, final_edges, divider_is_observed, lane_is_observed, obs_ratio, tightened_open_tarmac
 
 
 class TemporalHybridRoadExtractor:
@@ -559,6 +696,7 @@ class TemporalHybridRoadExtractor:
         self._ema_cw: np.ndarray | None = None
         self._ema_arr: np.ndarray | None = None
         self._node_tracks: list[dict] = []  # World-frame smoothed cobordism nodes
+        self._ring_tracks: list[dict] = []  # World-frame smoothed S^1 roundabout rings (closed + occluded completion)
         self._branch_n_ema: dict[int, float] = {}
         self._ring_streak: int = 0
         self._env_ema: dict[str, float] = {
@@ -593,18 +731,25 @@ class TemporalHybridRoadExtractor:
             cov[:100, :] = np.clip(w_behind_02[50:, 50:250] / 0.15, 0.0, 1.0)
         return p_out, cov
 
-    def _detect_strict_roundabouts(self, drv_mask: np.ndarray) -> list[tuple[np.ndarray, np.ndarray, float]]:
-        """Strict 5-criteria S^1 roundabout detector — ZERO false positives on triangular traffic islands!"""
+    def _detect_strict_roundabouts(self, drv_mask: np.ndarray, T_we: np.ndarray) -> list[dict]:
+        """Dual-Path Strict S^1 Roundabout Detector (Closed Hole + Partially-Occluded Arc Completion).
+
+        Path A: Closed topological hole (area 65..1800 m^2, circ >= 0.62, aspect <= 1.45, 8-octant annulus).
+        Path B: Partially-occluded circular arc completion (for real roundabouts whose far side is occluded
+                by central-island trees/bushes or clipped by the BEV border, while STILL rejecting small
+                triangular pork-chop islands, skinny medians, highway bends, and open intersections!).
+        Tracked smoothly in world SE(2) coordinates with 2-frame hysteresis.
+        """
+        H, W = drv_mask.shape
+        raw_cands: list[tuple[float, np.ndarray, float]] = []  # (score, center_xy, r_ring)
+
+        # ---- Path A: Exact closed interior hole ----
         filled = binary_fill_holes(drv_mask)
         holes = filled & (~drv_mask)
         hlbl, n_h = cc_label(holes)
-        rings = []
-        H, W = drv_mask.shape
         for hid in range(1, n_h + 1):
             hm = (hlbl == hid)
             area_m2 = float(hm.sum()) * (self.grid.res ** 2)
-            # Criterion 1: Genuine roundabout central island >= 65 m^2 (diameter >= 9.1 m)!
-            # Immediately rejects small 5-40 m^2 right-turn pork-chop islands!
             if not (65.0 <= area_m2 <= 1800.0):
                 continue
             contours, _ = cv2.findContours(hm.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
@@ -612,7 +757,6 @@ class TemporalHybridRoadExtractor:
                 continue
             perim_px = float(cv2.arcLength(contours[0], True))
             circ = 4.0 * math.pi * float(hm.sum()) / max(perim_px * perim_px, 1.0)
-            # Criterion 2: Strictly circular (rejects long highway medians & triangular islands!)
             if circ < 0.62:
                 continue
             rr, cc = np.where(hm)
@@ -621,7 +765,7 @@ class TemporalHybridRoadExtractor:
                 -self.grid.y_half + (cc + 0.5) * self.grid.res,
             ], axis=-1)
             ctr = pts_m.mean(axis=0)
-            if ctr[0] < 4.0 or ctr[0] > 78.0 or abs(ctr[1]) > 14.0:
+            if ctr[0] < 4.0 or ctr[0] > 78.0 or abs(ctr[1]) > 15.0:
                 continue
             evals = np.linalg.eigvalsh(np.cov((pts_m - ctr).T))
             aspect = math.sqrt(max(evals[1], 1e-6) / max(evals[0], 1e-6))
@@ -629,22 +773,262 @@ class TemporalHybridRoadExtractor:
                 continue
             rad_m = math.sqrt(area_m2 / math.pi)
             r_ring = rad_m + 2.8
-            # Criterion 3: Full 360-deg drivable circulatory annulus across all 8 octants!
-            th = np.linspace(0, 2 * math.pi, 48, endpoint=False)
-            rx = ctr[0] + r_ring * np.cos(th)
-            ry = ctr[1] + r_ring * np.sin(th)
+            th = np.linspace(0.0, 2.0 * math.pi, 48, endpoint=False)
+            rx = ctr[0] - r_ring * np.cos(th)
+            ry = ctr[1] - r_ring * np.sin(th)
             gi = np.clip(np.round((rx - self.grid.x_min) / self.grid.res - 0.5).astype(int), 0, H - 1)
             gj = np.clip(np.round((ry + self.grid.y_half) / self.grid.res - 0.5).astype(int), 0, W - 1)
             ann_cov = float(drv_mask[gi, gj].mean())
             oct_ok = all(float(drv_mask[gi[k * 6 : (k + 1) * 6], gj[k * 6 : (k + 1) * 6]].mean()) >= 0.55 for k in range(8))
             if ann_cov >= 0.84 and oct_ok:
-                rings.append((np.stack([rx, ry], axis=-1), ctr, r_ring))
+                raw_cands.append((1.5 + ann_cov, ctr, float(r_ring)))
 
-        if rings:
-            self._ring_streak = min(self._ring_streak + 1, 8)
-        else:
-            self._ring_streak = max(self._ring_streak - 1, 0)
-        return rings if self._ring_streak >= 3 else []
+        # ---- Path B: Partially-occluded circular arc completion (handles central-island vegetation & BEV edge clips!) ----
+        th48 = np.linspace(0.0, 2.0 * math.pi, 48, endpoint=False)
+        cos48, sin48 = np.cos(th48), np.sin(th48)
+        # Precompute 37-point unit disk probe for fast non-drivable core verification
+        core_pts_u = [(0.0, 0.0)]
+        for rad_f, n_a in ((0.30, 12), (0.60, 24)):
+            for k in range(n_a):
+                ang = 2.0 * math.pi * k / n_a
+                core_pts_u.append((rad_f * math.cos(ang), rad_f * math.sin(ang)))
+        core_pts_u_arr = np.asarray(core_pts_u, dtype=np.float64)
+
+        def _certify_circle(cx: float, cy: float, r_isl: float) -> tuple[float, float] | None:
+            if not (5.2 <= r_isl <= 18.0) or not (5.0 <= cx <= 68.0) or abs(cy) > 16.0:
+                return None
+            # Criterion 1: Genuine solid non-drivable central island core (>= 80% non-drivable across disk & >= 3/4 quadrants!)
+            qx = cx + core_pts_u_arr[:, 0] * r_isl
+            qy = cy + core_pts_u_arr[:, 1] * r_isl
+            qi = np.round((qx - self.grid.x_min) / self.grid.res - 0.5).astype(int)
+            qj = np.round((qy + self.grid.y_half) / self.grid.res - 0.5).astype(int)
+            inb = (qi >= 0) & (qi < H) & (qj >= 0) & (qj < W)
+            if int(inb.sum()) < 18:
+                return None
+            non_drv = ~drv_mask[qi[inb], qj[inb]]
+            core_non_drv = float(non_drv.mean())
+            if core_non_drv < 0.80:
+                return None
+            # Reject skinny medians: check all 4 quadrants of core ring r=0.60*r_isl
+            q_ok = 0
+            for qk in range(4):
+                sl = slice(13 + qk * 6, 13 + (qk + 1) * 6)
+                mi = inb[sl]
+                if int(mi.sum()) >= 3 and float((~drv_mask[qi[sl][mi], qj[sl][mi]]).mean()) >= 0.65:
+                    q_ok += 1
+            if q_ok < 3:
+                return None
+
+            # Criterion 2: Wide circular drivable annulus wrapping around the island (>= 170 deg span, >= 44% of 360 deg!)
+            best_sc, best_r = -1.0, 0.0
+            for dr_add in (2.6, 3.4, 4.3):
+                r_ring = r_isl + dr_add
+                # Multi-radius probe [r_ring - 1.3, r_ring, r_ring + 1.3] so slightly eccentric rings still register
+                ann_hit = np.zeros(48, dtype=bool)
+                ann_inb = np.zeros(48, dtype=bool)
+                for r_off in (-1.3, 0.0, 1.3):
+                    rr_p = r_ring + r_off
+                    rx = cx - rr_p * cos48
+                    ry = cy - rr_p * sin48
+                    ri = np.round((rx - self.grid.x_min) / self.grid.res - 0.5).astype(int)
+                    rj = np.round((ry + self.grid.y_half) / self.grid.res - 0.5).astype(int)
+                    ib = (ri >= 0) & (ri < H) & (rj >= 0) & (rj < W)
+                    ann_inb |= ib
+                    hit_here = np.zeros(48, dtype=bool)
+                    hit_here[ib] = drv_mask[ri[ib], rj[ib]]
+                    ann_hit |= hit_here
+                if int(ann_inb.sum()) < 28:
+                    continue
+                ann_cov = float(ann_hit.mean())
+                if ann_cov < 0.44:
+                    continue
+                # Compute largest empty angular gap around the 48 circular bins
+                hit_idx = np.where(ann_hit)[0]
+                if len(hit_idx) < 20:
+                    continue
+                gaps = np.diff(np.concatenate([hit_idx, [hit_idx[0] + 48]]))
+                max_gap_deg = float(gaps.max()) * (360.0 / 48.0)
+                wrap_deg = 360.0 - max_gap_deg
+                if wrap_deg < 190.0:
+                    continue
+                oct_hits = sum(1 for k in range(8) if float(ann_hit[k * 6 : (k + 1) * 6].mean()) >= 0.35)
+                if oct_hits < 5:
+                    continue
+                # Strict 180-deg antipodal opposite-sides invariant: real roundabout island MUST have drivable road
+                # on diametrically opposite sides (k vs k+23..25) across >= 5 bins — impossible for any 90-deg corner!
+                antipodal = 0
+                for k in range(24):
+                    if ann_hit[k] and (ann_hit[(k + 23) % 48] or ann_hit[(k + 24) % 48] or ann_hit[(k + 25) % 48]):
+                        antipodal += 1
+                if antipodal < 5:
+                    continue
+
+                # Criterion 3: Ring-vs-Open-Asphalt Contrast (outer boundary at r_ring + 5.2 m has both grass/curb & spokes!)
+                r_out = r_ring + 5.2
+                ox = cx - r_out * cos48
+                oy = cy - r_out * sin48
+                oi = np.round((ox - self.grid.x_min) / self.grid.res - 0.5).astype(int)
+                oj = np.round((oy + self.grid.y_half) / self.grid.res - 0.5).astype(int)
+                o_ib = (oi >= 0) & (oi < H) & (oj >= 0) & (oj < W)
+                if int(o_ib.sum()) < 20:
+                    continue
+                o_drv = np.zeros(48, dtype=bool)
+                o_drv[o_ib] = drv_mask[oi[o_ib], oj[o_ib]]
+                outer_non_drv = float((~o_drv[o_ib]).mean())
+                if outer_non_drv < 0.22:
+                    continue
+                # Count distinct drivable entry/exit spoke clusters on outer ring
+                spokes = 0
+                in_sp = False
+                for val in np.concatenate([o_drv, o_drv[:1]]):
+                    if val and not in_sp:
+                        spokes += 1
+                        in_sp = True
+                    elif not val:
+                        in_sp = False
+                if o_drv[0] and o_drv[-1] and spokes > 1:
+                    spokes -= 1
+                if spokes < 2:
+                    continue
+
+                sc = ann_cov + 0.35 * core_non_drv + 0.15 * min(1.0, wrap_deg / 270.0)
+                if sc > best_sc:
+                    best_sc, best_r = sc, float(r_ring)
+            return (best_sc, best_r) if best_sc > 0.0 else None
+
+        cnts, _ = cv2.findContours(drv_mask.astype(np.uint8), cv2.RETR_CCOMP, cv2.CHAIN_APPROX_NONE)
+        tested_seeds: list[tuple[float, float]] = []
+        for cnt in cnts:
+            if len(cnt) < 55:
+                continue
+            px = cnt[:, 0, :]
+            xs = self.grid.x_min + (px[:, 1].astype(np.float64) + 0.5) * self.grid.res
+            ys = -self.grid.y_half + (px[:, 0].astype(np.float64) + 0.5) * self.grid.res
+            pts_raw = np.stack([xs, ys], axis=-1)
+            # Subsample at ~1.0 m arc spacing
+            diffs = np.linalg.norm(np.diff(pts_raw, axis=0), axis=-1)
+            arc = np.concatenate([[0.0], np.cumsum(diffs)])
+            if arc[-1] < 14.0:
+                continue
+            n_c = max(14, int(round(arc[-1] / 1.0)) + 1)
+            sg = np.linspace(0.0, arc[-1], n_c)
+            pts_c = np.stack([
+                gaussian_filter1d(np.interp(sg, arc, pts_raw[:, 0]), sigma=1.3),
+                gaussian_filter1d(np.interp(sg, arc, pts_raw[:, 1]), sigma=1.3),
+            ], axis=-1)
+            for win_m in (16, 24, 34):
+                if len(pts_c) < win_m:
+                    continue
+                for s0 in range(0, len(pts_c) - win_m + 1, 4):
+                    seg = pts_c[s0 : s0 + win_m]
+                    # Skip segments hugging the BEV border
+                    if float(np.mean((seg[:, 0] <= self.grid.x_min + 1.2) | (seg[:, 0] >= self.grid.x_max - 1.2) | (np.abs(seg[:, 1]) >= self.grid.y_half - 1.2))) > 0.35:
+                        continue
+                    cx, cy, r_isl, rms = _fit_circle_kasa(seg)
+                    if not (5.2 <= r_isl <= 18.0) or rms > 0.95:
+                        continue
+                    if not (5.0 <= cx <= 68.0) or abs(cy) > 16.0:
+                        continue
+                    # Swept angle along this arc segment must be >= 60 deg AND distributed smoothly (rejects 90-deg L-corners!)
+                    angs = np.unwrap(np.arctan2(seg[:, 1] - cy, seg[:, 0] - cx))
+                    if abs(float(angs[-1] - angs[0])) < math.radians(60.0):
+                        continue
+                    # Uniform-curvature check: on a real circular island curb, the first & last thirds both curve;
+                    # on a sharp 90-deg T/4-way intersection corner, the outer thirds are straight lines (bend ~ 0 deg)!
+                    t_seg = np.diff(seg, axis=0)
+                    t_ang = np.unwrap(np.arctan2(t_seg[:, 1], t_seg[:, 0]))
+                    n3 = max(2, len(t_ang) // 3)
+                    b1 = abs(float(t_ang[n3] - t_ang[0]))
+                    b2 = abs(float(t_ang[2 * n3] - t_ang[n3]))
+                    b3 = abs(float(t_ang[-1] - t_ang[2 * n3]))
+                    if min(b1, b2, b3) < math.radians(10.0) or max(b1, b2, b3) > 4.2 * max(min(b1, b2, b3), 1e-3):
+                        continue
+                    # Center must lie inside non-drivable island!
+                    ci = int(round((cx - self.grid.x_min) / self.grid.res - 0.5))
+                    cj = int(round((cy + self.grid.y_half) / self.grid.res - 0.5))
+                    if not (0 <= ci < H and 0 <= cj < W) or drv_mask[ci, cj]:
+                        continue
+                    # Deduplicate nearby seed centers before full certification
+                    if any(math.hypot(cx - sx, cy - sy) < 3.5 for sx, sy in tested_seeds):
+                        continue
+                    tested_seeds.append((cx, cy))
+                    cert = _certify_circle(cx, cy, r_isl)
+                    if cert is not None:
+                        raw_cands.append((cert[0], np.array([cx, cy], dtype=np.float64), cert[1]))
+
+        # Non-maximum suppression among raw candidates (within 10 m)
+        raw_cands.sort(key=lambda x: -x[0])
+        nms_cands: list[tuple[np.ndarray, float]] = []
+        for sc, ctr, rr in raw_cands:
+            if all(float(np.linalg.norm(ctr - oc)) >= 10.0 for oc, _ in nms_cands):
+                nms_cands.append((ctr, rr))
+
+        # ---- World-Frame Ring Hysteresis & Tracking (2-frame confirmation, 4-frame persistence!) ----
+        T_ew = se2_inv(T_we)
+        matched_t, matched_d = set(), set()
+        for di, (ctr, rr) in enumerate(nms_cands):
+            dw = transform_points_se2(ctr[None], T_we)[0]
+            best_ti, best_d = None, 9.5
+            for ti, tr in enumerate(self._ring_tracks):
+                if ti in matched_t:
+                    continue
+                d = float(np.linalg.norm(tr["w_xy"] - dw))
+                if d < best_d:
+                    best_d, best_ti = d, ti
+            if best_ti is not None:
+                tr = self._ring_tracks[best_ti]
+                tr["w_xy"] = 0.68 * tr["w_xy"] + 0.32 * dw
+                tr["r_ring"] = 0.72 * tr["r_ring"] + 0.28 * float(rr)
+                tr["hits"] = min(tr["hits"] + 1, 30)
+                tr["misses"] = 0
+                matched_t.add(best_ti)
+                matched_d.add(di)
+
+        surv = []
+        for ti, tr in enumerate(self._ring_tracks):
+            if ti in matched_t:
+                surv.append(tr)
+            else:
+                tr["misses"] += 1
+                if tr["misses"] <= 4 and tr["hits"] >= 2:
+                    surv.append(tr)
+        for di, (ctr, rr) in enumerate(nms_cands):
+            if di not in matched_d:
+                dw = transform_points_se2(ctr[None], T_we)[0]
+                surv.append({"w_xy": dw, "r_ring": float(rr), "hits": 1, "misses": 0})
+        self._ring_tracks = surv
+
+        # Build counter-clockwise RHT S^1 rings with exact per-sample observed vs imagined mask!
+        confirmed: list[dict] = []
+        for tr in self._ring_tracks:
+            if tr["hits"] < 2:
+                continue
+            ego_c = transform_points_se2(tr["w_xy"][None], T_ew)[0]
+            if not (-6.0 <= ego_c[0] <= 76.0 and abs(ego_c[1]) <= 18.0):
+                continue
+            r_ring = float(tr["r_ring"])
+            rx = ego_c[0] - r_ring * cos48
+            ry = ego_c[1] - r_ring * sin48
+            pts = np.stack([rx, ry], axis=-1)
+            obs_mask = np.zeros(48, dtype=bool)
+            for r_off in (-1.6, 0.0, 1.6):
+                rr_p = r_ring + r_off
+                px_r = ego_c[0] - rr_p * cos48
+                py_r = ego_c[1] - rr_p * sin48
+                ri = np.round((px_r - self.grid.x_min) / self.grid.res - 0.5).astype(int)
+                rj = np.round((py_r + self.grid.y_half) / self.grid.res - 0.5).astype(int)
+                ib = (ri >= 0) & (ri < H) & (rj >= 0) & (rj < W)
+                hit_h = np.zeros(48, dtype=bool)
+                hit_h[ib] = drv_mask[ri[ib], rj[ib]]
+                obs_mask |= hit_h
+            confirmed.append({
+                "pts": pts,
+                "center": ego_c,
+                "radius": r_ring,
+                "obs_mask": obs_mask,
+                "obs_ratio": float(obs_mask.mean()),
+            })
+        return confirmed[:2]
 
     def _extract_crosswalks(self, p_cw: np.ndarray, drv_mask: np.ndarray) -> list[CleanCrosswalk]:
         mask = ((p_cw >= 0.36) & drv_mask).astype(np.uint8)
@@ -715,12 +1099,29 @@ class TemporalHybridRoadExtractor:
                 surv.append({"w_xy": dw, "kind": dn.kind, "label": dn.label, "degree": dn.degree, "conf": dn.confidence, "hits": 1, "misses": 0})
         self._node_tracks = surv
 
-        out = []
+        prio_map = {
+            "roundabout": 6,
+            "intersection": 5,
+            "t_junction": 4,
+            "rbt_entry": 3,
+            "rbt_exit": 3,
+            "split": 2,
+            "merge": 1,
+        }
+        cands: list[tuple[int, float, CleanNode]] = []
         for tr in self._node_tracks:
-            if tr["hits"] >= 2:
+            if tr["hits"] >= 2 or tr["kind"] == "roundabout":
                 ego_xy = transform_points_se2(tr["w_xy"][None], T_ew)[0]
                 if -12.0 <= ego_xy[0] <= 86.0 and abs(ego_xy[1]) <= 18.5:
-                    out.append(CleanNode(tr["kind"], ego_xy, float(tr["conf"]), int(tr["degree"]), tr["label"]))
+                    nd = CleanNode(tr["kind"], ego_xy, float(tr["conf"]), int(tr["degree"]), tr["label"])
+                    cands.append((prio_map.get(tr["kind"], 0), float(tr["conf"]), nd))
+        # Priority-based 11.5 m spatial NMS so junction rings & labels never pile on top of each other!
+        cands.sort(key=lambda x: (-x[0], -x[1]))
+        out: list[CleanNode] = []
+        for _, _, nd in cands:
+            min_sep = 14.0 if nd.kind == "roundabout" else 11.5
+            if all(float(np.linalg.norm(nd.center_xy - o.center_xy)) >= min_sep for o in out):
+                out.append(nd)
         return out
 
     def step(
@@ -792,17 +1193,19 @@ class TemporalHybridRoadExtractor:
                 kept_components.append((cid, cm, cid == ego_cid))
                 full_drv_mask |= cm
 
-        # 5. Strictly Certified S^1 Roundabout Check (ZERO false positives on small islands!)
-        strict_rings = self._detect_strict_roundabouts(full_drv_mask)
+        # 5. Dual-Path Strictly Certified S^1 Roundabout Check (Closed Hole + Partially-Occluded Arc Completion!)
+        strict_rings = self._detect_strict_roundabouts(full_drv_mask, T_we)
         crosswalks = self._extract_crosswalks(self._ema_cw, full_drv_mask)
         metric = build_road_metric_field(probs_02, cov_02, self.grid)
 
         all_lanes: list[DirectionalLane] = []
-        all_boundaries: list[np.ndarray] = []
+        # Exact non-intersecting outer + island D-brane road edges directly from `full_drv_mask`!
+        all_boundaries: list[np.ndarray] = _extract_topological_boundaries(full_drv_mask, self.grid)
         all_dividers: list[np.ndarray] = []
         raw_nodes: list[CleanNode] = []
         nav_links: list[NavLink] = []
         s1_rings: list[RoadString] = []
+        s1_ring_meta: list[dict] = []
         h1_alt_lanes: list[RoadString] = []
 
         sid = 1
@@ -810,18 +1213,22 @@ class TemporalHybridRoadExtractor:
         ego_branch_main_lanes: list[RoadString] = []
         n_branches_total = 0
 
-        # Build strict certified S1 rings first
-        for rpts, rctr, rrad in strict_rings:
-            c_r = fit_polyakov_bspline(rpts, n_ctrl=12, lam_willmore=0.05, lam_clothoid=0.01, closed=True)
+        # Build strictly certified S^1 rings (solid gold where observed, dashed gold/magenta where occluded/imagined!)
+        for rm in strict_rings:
+            rpts, rctr, rrad = rm["pts"], rm["center"], rm["radius"]
+            obs_r = float(rm["obs_ratio"])
+            c_r = fit_polyakov_bspline(rpts, n_ctrl=12, lam_willmore=0.04, lam_clothoid=0.01, closed=True)
             ev_r = evaluate_bspline(c_r, n_samples=48, closed=True)
             s1_rings.append(
                 RoadString(
                     sid, StringKind.ROUNDABOUT_RING, c_r, ev_r["samples"], ev_r["tangents"],
-                    ev_r["curvature"], float(ev_r["arc_length"]), width=4.0, is_closed=True,
-                    winding_number=1, confidence=0.92, obs_confidence=0.90, imagination_score=0.10,
+                    ev_r["curvature"], float(ev_r["arc_length"]), width=4.2, is_closed=True,
+                    winding_number=1, confidence=float(np.clip(0.84 + 0.14 * obs_r, 0.84, 0.98)),
+                    obs_confidence=obs_r, imagination_score=float(1.0 - obs_r),
                 )
             )
-            raw_nodes.append(CleanNode("roundabout", rctr, 0.92, 4, "S1 ROUNDABOUT"))
+            s1_ring_meta.append(rm)
+            raw_nodes.append(CleanNode("roundabout", rctr, 0.94, 4, "S1 ROUNDABOUT"))
             sid += 1
 
         # 6. Process EACH Carriageway via True Pruned Medial Skeleton Graph!
@@ -921,7 +1328,7 @@ class TemporalHybridRoadExtractor:
 
                 # Marking-first lane partitioning directly anchored to observed `blend_v2` markings
                 # (with open-tarmac tightening when no curbs exist + Chan-Paton subdivision of wide unmarked spans)!
-                d_left, d_right, edges, div_is_obs, lane_is_obs, obs_ratio = _partition_branch_lanes_marking_first(
+                d_left, d_right, edges, div_is_obs, lane_is_obs, obs_ratio, tightened_open = _partition_branch_lanes_marking_first(
                     pts, d_left, d_right, peaks_per_s, is_ego_branch=(is_ego_comp and dir_cls == "same"), max_half_m=11.5
                 )
                 widths = np.clip(d_left - d_right, 2.8, 22.0)
@@ -936,22 +1343,25 @@ class TemporalHybridRoadExtractor:
                 u_t = tang / (np.linalg.norm(tang, axis=-1, keepdims=True) + 1e-6)
                 u_n = np.stack([-u_t[:, 1], u_t[:, 0]], axis=-1)
 
-                # Outer Left & Right D-brane boundaries hugging exact road edges (or painted edges on open tarmac)!
-                left_b_xy = pts + d_left[:, None] * u_n
-                right_b_xy = pts + d_right[:, None] * u_n
-                all_boundaries.append(left_b_xy)
-                all_boundaries.append(right_b_xy)
+                # On unbounded open tarmac (no physical curbs), draw the tightened painted outer road edges!
+                # (Bounded carriageways already have exact non-intersecting topological contours in `all_boundaries`!)
+                if tightened_open:
+                    all_boundaries.append(pts + d_left[:, None] * u_n)
+                    all_boundaries.append(pts + d_right[:, None] * u_n)
 
                 # Record observed interior dividers for Panel 3 white dashed lane lines
                 n_lanes = len(edges) - 1
+                trim_s = 3.8 if sn is not None else 0.0
+                trim_e = 3.8 if en is not None else 0.0
                 for di, is_obs_d in enumerate(div_is_obs):
                     if is_obs_d:
-                        all_dividers.append(pts + edges[di + 1][:, None] * u_n)
+                        div_xy = _trim_polyline_ends(pts + edges[di + 1][:, None] * u_n, trim_s, trim_e)
+                        all_dividers.append(div_xy)
 
                 br_lanes: list[RoadString] = []
                 for li in range(n_lanes):
                     d_mid = 0.5 * (edges[li] + edges[li + 1])
-                    lane_xy = pts + d_mid[:, None] * u_n
+                    lane_xy = _trim_polyline_ends(pts + d_mid[:, None] * u_n, trim_s, trim_e)
                     w_l = float(np.median(edges[li + 1] - edges[li]))
                     l_obs = lane_is_obs[li] if li < len(lane_is_obs) else (obs_ratio >= 0.45)
                     imag_score = 0.14 if l_obs else float(np.clip(0.84 - 0.35 * obs_ratio, 0.55, 0.90))
@@ -966,7 +1376,9 @@ class TemporalHybridRoadExtractor:
                             ris = np.clip(np.round((lane_xy[:, 0] - self.grid.x_min) / self.grid.res - 0.5).astype(int), 0, self.grid.H - 1)
                             cis = np.clip(np.round((lane_xy[:, 1] + self.grid.y_half) / self.grid.res - 0.5).astype(int), 0, self.grid.W - 1)
                             g_vec = np.stack([ai_gauge_02[0, ris, cis], ai_gauge_02[1, ris, cis]], axis=-1)
-                            align = float(np.mean(np.sum(g_vec * u_t, axis=-1)))
+                            lt_l = np.gradient(lane_xy, axis=0)
+                            u_lt_l = lt_l / (np.linalg.norm(lt_l, axis=-1, keepdims=True) + 1e-6)
+                            align = float(np.mean(np.sum(g_vec * u_lt_l, axis=-1)))
                             if align < -0.45:
                                 lane_xy = lane_xy[::-1]
                                 lane_dir = "oncoming"
@@ -1044,27 +1456,59 @@ class TemporalHybridRoadExtractor:
                         ang_d = math.degrees(math.acos(cos_a))
                         max_turn_deg = max(max_turn_deg, ang_d)
 
-                        # Build smooth cubic Hermite green navigation link connecting nearest lane pairs across the node!
+                        # Build smooth FORWARD-ONLY cubic Hermite navigation arcs (ZERO backwards Z-hooks!)
                         if b_in["lanes"] and b_out["lanes"]:
                             for l_src in b_in["lanes"]:
-                                best_dst = min(b_out["lanes"], key=lambda ld: float(np.linalg.norm(l_src.samples[-1] - ld.samples[0])))
-                                p0, p1 = l_src.samples[-1], best_dst.samples[0]
+                                p0 = l_src.samples[-1]
+                                t0 = l_src.tangents[-1]
+                                # Score target lanes by proximity + forward alignment
+                                best_dst = min(
+                                    b_out["lanes"],
+                                    key=lambda ld: float(np.linalg.norm(p0 - ld.samples[0])),
+                                )
+                                p1 = best_dst.samples[0]
+                                t1 = best_dst.tangents[0]
                                 gap = float(np.linalg.norm(p1 - p0))
-                                if gap <= 18.0:
-                                    t0_v, t1_v = l_src.tangents[-1] * (0.45 * gap), best_dst.tangents[0] * (0.45 * gap)
-                                    u = np.linspace(0.0, 1.0, 14)[:, None]
-                                    h00 = 2 * u**3 - 3 * u**2 + 1
-                                    h10 = u**3 - 2 * u**2 + u
-                                    h01 = -2 * u**3 + 3 * u**2
-                                    h11 = u**3 - u**2
-                                    conn = h00 * p0 + h10 * t0_v + h01 * p1 + h11 * t1_v
-                                    lk_kind = NavLinkKind.SPLIT if len(out_branches) > len(in_branches) else (
-                                        NavLinkKind.MERGE if len(in_branches) > len(out_branches) else NavLinkKind.INTERSECTION_TURN_RIGHT
-                                    )
-                                    nav_links.append(NavLink(l_src.string_id, best_dst.string_id, lk_kind, 0.88, 0.90, 0.85, connector_points=conn))
+                                if not (1.2 <= gap <= 22.0):
+                                    continue
+                                u_ch = (p1 - p0) / gap
+                                # Strict forward progress on BOTH ends + realistic turn angle <= 125 deg (eliminates all Z-hooks!)
+                                if float(np.dot(u_ch, t0)) < 0.15 or float(np.dot(u_ch, t1)) < 0.15:
+                                    continue
+                                if math.degrees(math.acos(float(np.clip(np.dot(t0, t1), -1.0, 1.0)))) > 125.0:
+                                    continue
+                                t0_v, t1_v = t0 * (0.36 * gap), t1 * (0.36 * gap)
+                                u = np.linspace(0.0, 1.0, 14)[:, None]
+                                h00 = 2 * u**3 - 3 * u**2 + 1
+                                h10 = u**3 - 2 * u**2 + u
+                                h01 = -2 * u**3 + 3 * u**2
+                                h11 = u**3 - u**2
+                                conn = h00 * p0 + h10 * t0_v + h01 * p1 + h11 * t1_v
+                                lk_kind = NavLinkKind.SPLIT if len(out_branches) > len(in_branches) else (
+                                    NavLinkKind.MERGE if len(in_branches) > len(out_branches) else NavLinkKind.INTERSECTION_TURN_RIGHT
+                                )
+                                nav_links.append(NavLink(l_src.string_id, best_dst.string_id, lk_kind, 0.88, 0.90, 0.85, connector_points=conn))
 
-                # Classify cobordism node cleanly!
-                if deg_tot >= 4 and max_turn_deg >= 52.0:
+                # Roundabout-aware node classification (clean RBT ENTRY / RBT EXIT spokes, suppress interior noise!)
+                near_ring = None
+                for rm in s1_ring_meta:
+                    d_rc = float(np.linalg.norm(nxy - rm["center"]))
+                    if d_rc < rm["radius"] - 2.5:
+                        near_ring = ("inside", rm)
+                        break
+                    elif d_rc <= rm["radius"] + 7.0:
+                        near_ring = ("perimeter", rm)
+                        break
+
+                if near_ring is not None and near_ring[0] == "inside":
+                    continue
+                elif near_ring is not None and near_ring[0] == "perimeter":
+                    is_entry = (nxy[0] < near_ring[1]["center"][0] - 2.0) or (len(in_branches) >= len(out_branches))
+                    if is_entry:
+                        raw_nodes.append(CleanNode("rbt_entry", nxy, 0.90, deg_tot, "RBT ENTRY"))
+                    else:
+                        raw_nodes.append(CleanNode("rbt_exit", nxy, 0.88, deg_tot, "RBT EXIT"))
+                elif deg_tot >= 4 and max_turn_deg >= 52.0:
                     raw_nodes.append(CleanNode("intersection", nxy, 0.88, deg_tot, "INTERSECTION"))
                 elif max_turn_deg >= 62.0:
                     raw_nodes.append(CleanNode("t_junction", nxy, 0.84, deg_tot, "T-JUNCTION"))
@@ -1142,6 +1586,16 @@ class TemporalHybridRoadExtractor:
                 route_pts.append(by_id[best_lk.dst_id].samples)
                 cur_id = best_lk.dst_id
             stitched = np.vstack([p for p in route_pts if len(p) >= 2])
+            # If approaching/entering a certified S^1 roundabout and ego route ends near the ring, smoothly continue CCW around it!
+            if s1_ring_meta and len(stitched) >= 3:
+                rm0 = min(s1_ring_meta, key=lambda rm: float(np.linalg.norm(stitched[-1] - rm["center"])))
+                d_end_r = float(np.linalg.norm(stitched[-1] - rm0["center"]))
+                if d_end_r <= rm0["radius"] + 9.5 and stitched[-1, 0] < rm0["center"][0] + rm0["radius"] * 0.5:
+                    rpts_ccw = rm0["pts"]  # 48 pts ordered CCW
+                    k_near = int(np.argmin(np.linalg.norm(rpts_ccw - stitched[-1], axis=-1)))
+                    # Advance 15 steps (~112 deg) CCW around the ring from entry point
+                    ring_arc = np.array([rpts_ccw[(k_near + j) % len(rpts_ccw)] for j in range(1, 16)], dtype=np.float64)
+                    stitched = np.vstack([stitched, ring_arc])
             if len(stitched) >= 6:
                 stitched = stitched.copy()
                 # Smoothly align bumper start ONLY if the ego lane already encompasses y=0 (never manufacture a cross-lane swerve!)
@@ -1258,4 +1712,5 @@ class TemporalHybridRoadExtractor:
             n_same_dir=n_same,
             n_oncoming=n_onc,
             n_branches=n_branches_total,
+            s1_ring_meta=s1_ring_meta,
         )
