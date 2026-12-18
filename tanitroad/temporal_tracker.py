@@ -347,16 +347,16 @@ def _normal_march_corridor(
         d_left[i] = max(dl, 1.3)
         d_right[i] = -max(dr, 1.3)
 
-        # Sample `p_lane` strictly inside [d_right + 1.2, d_left - 1.2]
-        ds = np.arange(d_right[i] + 1.2, d_left[i] - 1.15, 0.25, dtype=np.float32)
+        # Sample `p_lane` strictly inside [d_right + 0.8, d_left - 0.8] (sharper sigma keeps thin dashed lines!)
+        ds = np.arange(d_right[i] + 0.8, d_left[i] - 0.75, 0.25, dtype=np.float32)
         peaks_d: list[float] = []
         if len(ds) >= 5:
             qs = p0[None, :] + ds[:, None] * nv[None, :]
             ris = np.clip(np.round((qs[:, 0] - grid.x_min) / grid.res - 0.5).astype(int), 0, H - 1)
             cis = np.clip(np.round((qs[:, 1] + grid.y_half) / grid.res - 0.5).astype(int), 0, W - 1)
-            prof = gaussian_filter1d(p_lane[ris, cis].astype(np.float32), sigma=1.3)
+            prof = gaussian_filter1d(p_lane[ris, cis].astype(np.float32), sigma=0.9)
             for m in range(1, len(prof) - 1):
-                if prof[m] >= 0.14 and prof[m] >= prof[m - 1] and prof[m] >= prof[m + 1]:
+                if prof[m] >= 0.11 and prof[m] >= prof[m - 1] and prof[m] >= prof[m + 1]:
                     dp = float(ds[m])
                     if not peaks_d or abs(dp - peaks_d[-1]) >= 2.2:
                         peaks_d.append(dp)
@@ -369,6 +369,179 @@ def _normal_march_corridor(
         d_left = gaussian_filter1d(d_left, sigma=1.6)
         d_right = gaussian_filter1d(d_right, sigma=1.6)
     return d_left, d_right, peaks_per_s
+
+
+def _partition_branch_lanes_marking_first(
+    pts: np.ndarray,
+    d_left: np.ndarray,
+    d_right: np.ndarray,
+    peaks_per_s: list[list[float]],
+    is_ego_branch: bool,
+    max_half_m: float = 11.5,
+) -> tuple[np.ndarray, np.ndarray, list[np.ndarray], list[bool], list[bool], float]:
+    """Marking-first lane partitioning directly anchored to observed `blend_v2` yellow lines.
+
+    1. Tracks every persistent observed lane-marking polyline across stations `s = 0..M-1`
+       (bridging dashed-line gaps & brief occlusions up to ~20 m).
+    2. On unbounded open-tarmac corridors (both curbs hit `max_half_m` with no physical grass/curb),
+       tightens the road edges `[d_right, d_left]` onto the outermost continuous painted road-edge
+       markings around the ego corridor instead of inventing fake lanes across empty tarmac.
+    3. Places interior dividers directly on EVERY persistent observed marking track (no 1/N prior
+       grid drift!), and subdivides ONLY unmarked spans wider than 5.4 m via the Chan-Paton prior.
+
+    Returns:
+      (d_left_out, d_right_out, edges_list, divider_is_observed, lane_is_observed, obs_ratio)
+    """
+    M = len(pts)
+    d_left_out = d_left.copy()
+    d_right_out = d_right.copy()
+
+    # --- Step A: Associate observed lane-marking peaks along `s = 0..M-1` into continuous 1D tracks
+    tracks: list[dict] = []
+    max_gap_s = 14  # ~21 m longitudinal gap bridging (handles dashed lines & brief crosswalk gaps)
+    for s, pks in enumerate(peaks_per_s):
+        used_t: set[int] = set()
+        for dp in pks:
+            best_ti = None
+            best_err = 1.15
+            for ti, tr in enumerate(tracks):
+                if ti in used_t:
+                    continue
+                if s - tr["s"][-1] > max_gap_s:
+                    continue
+                err = abs(dp - tr["d"][-1])
+                if err < best_err:
+                    best_err = err
+                    best_ti = ti
+            if best_ti is not None:
+                tracks[best_ti]["s"].append(s)
+                tracks[best_ti]["d"].append(dp)
+                used_t.add(best_ti)
+            else:
+                tracks.append({"s": [s], "d": [dp]})
+
+    min_hits = max(4, int(math.ceil(0.22 * M)))
+    valid_tracks: list[dict] = []
+    s_all = np.arange(M, dtype=np.float32)
+    for tr in tracks:
+        if len(tr["s"]) < min_hits:
+            continue
+        ts = np.asarray(tr["s"], dtype=np.float32)
+        td = np.asarray(tr["d"], dtype=np.float32)
+        # Require meaningful longitudinal extent (>= 20% of branch length)
+        if (ts[-1] - ts[0]) < max(3.0, 0.20 * (M - 1)):
+            continue
+        interp_d = np.interp(s_all, ts, td).astype(np.float32)
+        if M >= 5:
+            interp_d = gaussian_filter1d(interp_d, sigma=1.6)
+        valid_tracks.append({
+            "d_arr": interp_d,
+            "med_d": float(np.median(interp_d)),
+            "hits": len(tr["s"]),
+            "cov": float(len(tr["s"])) / float(max(M, 1)),
+        })
+
+    # Sort right -> left and merge near-duplicate double lines (< 2.15 m apart, keeping stronger track)
+    valid_tracks.sort(key=lambda t: t["med_d"])
+    merged_tracks: list[dict] = []
+    for tr in valid_tracks:
+        if not merged_tracks or (tr["med_d"] - merged_tracks[-1]["med_d"]) >= 2.15:
+            merged_tracks.append(tr)
+        elif tr["hits"] > merged_tracks[-1]["hits"]:
+            merged_tracks[-1] = tr
+
+    # --- Step B: Open-Tarmac Corridor Tightening (e.g., proving ground / wide unmarked apron)
+    open_left = float(np.median(d_left_out)) >= (max_half_m - 0.8)
+    open_right = float(np.median(-d_right_out)) >= (max_half_m - 0.8)
+    tightened_open_tarmac = False
+
+    if open_left and open_right and len(merged_tracks) >= 2:
+        # Compute ego's signed lateral offset relative to the branch near x in [0, 10]
+        if is_ego_branch:
+            near_i = int(np.argmin(np.linalg.norm(pts - np.array([3.0, 0.0]), axis=-1)))
+            tang_i = pts[min(near_i + 1, M - 1)] - pts[max(near_i - 1, 0)]
+            u_ti = tang_i / (float(np.linalg.norm(tang_i)) + 1e-6)
+            u_ni = np.array([-u_ti[1], u_ti[0]], dtype=np.float64)
+            anchor_d = float(np.dot(-pts[near_i], u_ni))  # ego (0,0) offset in branch normal coords
+        else:
+            anchor_d = 0.0
+
+        # Pick contiguous cluster of markings around `anchor_d` with single-lane spacing <= 5.4 m
+        m_vals = [t["med_d"] for t in merged_tracks]
+        seed_idx = int(np.argmin([abs(v - anchor_d) for v in m_vals]))
+        lo_idx, hi_idx = seed_idx, seed_idx
+        while lo_idx > 0 and (m_vals[lo_idx] - m_vals[lo_idx - 1]) <= 5.4:
+            lo_idx -= 1
+        while hi_idx < len(merged_tracks) - 1 and (m_vals[hi_idx + 1] - m_vals[hi_idx]) <= 5.4:
+            hi_idx += 1
+
+        cluster = merged_tracks[lo_idx : hi_idx + 1]
+        if len(cluster) >= 2 and (cluster[-1]["med_d"] - cluster[0]["med_d"]) >= 2.6:
+            # Verify ego sits inside (or adjacent within 1.5 m to) the painted corridor
+            if (not is_ego_branch) or (cluster[0]["med_d"] - 1.5 <= anchor_d <= cluster[-1]["med_d"] + 1.5):
+                d_right_out = cluster[0]["d_arr"].copy()
+                d_left_out = cluster[-1]["d_arr"].copy()
+                merged_tracks = cluster[1:-1]  # Outer markings became the painted road edges!
+                tightened_open_tarmac = True
+
+    # --- Step C: Keep genuine interior observed dividers (clearance >= 2.0 m from both outer edges)
+    interior_tracks: list[dict] = []
+    for tr in merged_tracks:
+        clr_r = float(np.median(tr["d_arr"] - d_right_out))
+        clr_l = float(np.median(d_left_out - tr["d_arr"]))
+        if clr_r >= 2.0 and clr_l >= 2.0:
+            interior_tracks.append(tr)
+
+    # --- Step D: Assemble strictly ordered edges, subdividing ONLY unmarked spans wider than 5.4 m!
+    base_edges = [d_right_out] + [tr["d_arr"] for tr in interior_tracks] + [d_left_out]
+    base_is_obs_edge = [tightened_open_tarmac] + [True] * len(interior_tracks) + [tightened_open_tarmac]
+
+    final_edges: list[np.ndarray] = [base_edges[0]]
+    divider_is_observed: list[bool] = []
+    lane_is_observed: list[bool] = []
+
+    for si in range(len(base_edges) - 1):
+        e_lo = base_edges[si]
+        e_hi = base_edges[si + 1]
+        span_w = float(np.median(e_hi - e_lo))
+        lo_obs = base_is_obs_edge[si]
+        hi_obs = base_is_obs_edge[si + 1]
+
+        if span_w <= 5.4:
+            # Single clean lane directly bounded by observed marking(s) / curb!
+            lane_is_observed.append(bool(lo_obs or hi_obs or tightened_open_tarmac))
+        else:
+            # Unmarked multi-lane span -> subdivide cleanly via Chan-Paton physical lane-width prior
+            max_sub = max(2, min(4, int(math.floor(span_w / 2.85))))
+            n_sub = int(np.clip(round(span_w / 3.55), 2, max_sub))
+            for k in range(1, n_sub):
+                frac = float(k) / float(n_sub)
+                final_edges.append((e_lo + frac * (e_hi - e_lo)).astype(np.float32))
+                divider_is_observed.append(False)
+            for k in range(n_sub):
+                # Edge lanes bordering an observed marking carry partial observation; pure interior are imagined
+                edge_touched = (k == 0 and lo_obs) or (k == n_sub - 1 and hi_obs)
+                lane_is_observed.append(bool(edge_touched and span_w <= 8.2))
+
+        if si < len(base_edges) - 2:
+            final_edges.append(e_hi)
+            divider_is_observed.append(True)
+
+    final_edges.append(base_edges[-1])
+
+    # Enforce strict monotonic non-crossing minimum lane width (2.35 m) across every station
+    n_edges = len(final_edges)
+    for k in range(1, n_edges - 1):
+        final_edges[k] = np.clip(
+            final_edges[k],
+            final_edges[k - 1] + 2.35,
+            final_edges[-1] - 2.35 * (n_edges - 1 - k),
+        )
+
+    obs_ratio = float(np.mean(lane_is_observed)) if lane_is_observed else 0.0
+    if tightened_open_tarmac or len(interior_tracks) > 0:
+        obs_ratio = max(obs_ratio, 0.72 if tightened_open_tarmac else 0.55)
+    return d_left_out, d_right_out, final_edges, divider_is_observed, lane_is_observed, obs_ratio
 
 
 class TemporalHybridRoadExtractor:
@@ -745,66 +918,44 @@ class TemporalHybridRoadExtractor:
 
                 # Measure exact orthogonal curbs & observed lane-line peaks strictly inside `work_mask`!
                 d_left, d_right, peaks_per_s = _normal_march_corridor(pts, work_mask, self._ema_lane, self.grid)
-                widths = np.clip(d_left - d_right, 2.8, 18.0)
+
+                # Marking-first lane partitioning directly anchored to observed `blend_v2` markings
+                # (with open-tarmac tightening when no curbs exist + Chan-Paton subdivision of wide unmarked spans)!
+                d_left, d_right, edges, div_is_obs, lane_is_obs, obs_ratio = _partition_branch_lanes_marking_first(
+                    pts, d_left, d_right, peaks_per_s, is_ego_branch=(is_ego_comp and dir_cls == "same"), max_half_m=11.5
+                )
+                widths = np.clip(d_left - d_right, 2.8, 22.0)
                 med_w = float(np.median(widths))
                 if is_ego_comp and dir_cls == "same":
-                    ego_road_width = max(ego_road_width, med_w) if med_w < 17.5 else med_w
+                    d_near_w = float(np.min(np.linalg.norm(pts - np.array([4.0, 0.0]), axis=-1)))
+                    if d_near_w < 6.0 or ego_road_width == 7.0:
+                        ego_road_width = med_w
 
                 # Tangents & normals of oriented branch
                 tang = np.gradient(pts, axis=0)
                 u_t = tang / (np.linalg.norm(tang, axis=-1, keepdims=True) + 1e-6)
                 u_n = np.stack([-u_t[:, 1], u_t[:, 0]], axis=-1)
 
-                # Outer Left & Right D-brane boundaries hugging exact road edges!
+                # Outer Left & Right D-brane boundaries hugging exact road edges (or painted edges on open tarmac)!
                 left_b_xy = pts + d_left[:, None] * u_n
                 right_b_xy = pts + d_right[:, None] * u_n
                 all_boundaries.append(left_b_xy)
                 all_boundaries.append(right_b_xy)
 
-                # Strict Physical Lane Count (min lane width 2.85 m -> NEVER 3 lanes in 6.5 m or 6 in 15 m!)
-                div_counts = [len(pk) for pk in peaks_per_s]
-                obs_ratio = float(np.mean([c > 0 for c in div_counts])) if div_counts else 0.0
-                max_phys = max(1, min(4, int(math.floor(med_w / 2.85))))
-                chan_paton = int(np.clip(round(med_w / 3.55), 1, max_phys))
-                if obs_ratio >= 0.30:
-                    nz = [c for c in div_counts if c > 0]
-                    n_div_obs = int(round(float(np.median(nz))))
-                    n_lanes = int(np.clip(n_div_obs + 1, 1, max_phys))
-                else:
-                    n_lanes = chan_paton
-
-                # Construct exact non-crossing dividers & parallel lanes locked onto `blend_v2` markings!
-                n_div = max(0, n_lanes - 1)
-                div_d = np.zeros((n_div, len(pts)), dtype=np.float32)
-                for di in range(n_div):
-                    frac = float(di + 1) / float(n_lanes)
-                    prior = d_right + frac * (d_left - d_right)
-                    obs_arr = prior.copy()
-                    w_arr = np.zeros(len(pts), dtype=np.float32)
-                    for k, pks in enumerate(peaks_per_s):
-                        if pks:
-                            bp = min(pks, key=lambda v: abs(v - prior[k]))
-                            if abs(bp - prior[k]) <= 1.35:
-                                obs_arr[k] = bp
-                                w_arr[k] = 1.0
-                    ws = gaussian_filter1d(w_arr, sigma=1.5)
-                    div_d[di] = gaussian_filter1d(ws * obs_arr + (1.0 - ws) * prior, sigma=1.8)
-                    if float(w_arr.mean()) >= 0.18:
-                        all_dividers.append(pts + div_d[di][:, None] * u_n)
-
-                # Strictly ordered lateral edges [d_right, div_0, ..., d_left]
-                edges = [d_right] + [div_d[di] for di in range(n_div)] + [d_left]
-                for k in range(1, len(edges) - 1):
-                    edges[k] = np.clip(edges[k], edges[k - 1] + 2.4, edges[-1] - 2.4 * (len(edges) - 1 - k))
+                # Record observed interior dividers for Panel 3 white dashed lane lines
+                n_lanes = len(edges) - 1
+                for di, is_obs_d in enumerate(div_is_obs):
+                    if is_obs_d:
+                        all_dividers.append(pts + edges[di + 1][:, None] * u_n)
 
                 br_lanes: list[RoadString] = []
-                imag_score = float(np.clip(1.0 - 1.35 * obs_ratio, 0.05, 0.90))
-                is_imag = imag_score > 0.58
-
                 for li in range(n_lanes):
                     d_mid = 0.5 * (edges[li] + edges[li + 1])
                     lane_xy = pts + d_mid[:, None] * u_n
                     w_l = float(np.median(edges[li + 1] - edges[li]))
+                    l_obs = lane_is_obs[li] if li < len(lane_is_obs) else (obs_ratio >= 0.45)
+                    imag_score = 0.14 if l_obs else float(np.clip(0.84 - 0.35 * obs_ratio, 0.55, 0.90))
+                    is_imag = (not l_obs) and (imag_score > 0.58)
 
                     # Check AI dense U(1) gauge field on undivided ego carriageways (detects 2-way undivided oncoming lane!)
                     lane_dir = dir_cls
@@ -927,39 +1078,65 @@ class TemporalHybridRoadExtractor:
         # 8. World-Frame Stabilize Cobordism Nodes (eliminates flicker!)
         confirmed_nodes = self._update_node_tracks(raw_nodes, T_we)
 
-        # 9. Identify Exact Ego Lane & Stitch Forward Route Across Splits for Smooth 5-Mode Trajectories!
+        # 9. Identify Exact Ego Lane (strictly containing ego y=0!) & Ray-Aligned Forward Route Stitching!
         ego_lane_dl: DirectionalLane | None = None
-        best_ego_d = 1e9
+        best_ego_score = 1e9
         for dl in all_lanes:
             if dl.direction_class == "oncoming":
                 continue
             pts = dl.string.samples
-            if pts[:, 0].max() < 3.0:
+            if pts[:, 0].max() < 3.0 or pts[:, 0].min() > 14.0:
                 continue
-            dists = np.linalg.norm(pts - np.array([4.0, 0.0]), axis=-1)
-            d0 = float(dists.min())
-            if d0 < best_ego_d:
-                best_ego_d = d0
+            near_mask = (pts[:, 0] >= -2.0) & (pts[:, 0] <= 10.0)
+            sub_p = pts[near_mask] if near_mask.any() else pts
+            idx0 = int(np.argmin(np.abs(sub_p[:, 0] - 2.5)))
+            lat_err = abs(float(sub_p[idx0, 1]))
+            lon_pen = 0.20 * abs(float(sub_p[idx0, 0]) - 2.5)
+            # Strong preference for lanes that physically contain ego (y=0 inside lane half-width!)
+            inside_bonus = 0.0 if lat_err <= (0.52 * dl.string.width + 0.25) else 4.0
+            score = lat_err + lon_pen + inside_bonus
+            if score < best_ego_score:
+                best_ego_score = score
                 ego_lane_dl = dl
 
         if ego_lane_dl is not None:
             ego_lane_dl.direction_class = "ego"
 
-        # Stitch forward ego path through downstream nav_links so trajectories flow smoothly past splits/intersections!
+        # Stitch forward ego path through ray-aligned downstream nav_links (never jumping sideways across lanes/medians!)
         trajs: dict[str, TrajectoryHypothesis] = {}
         if ego_lane_dl is not None:
             by_id = {dl.string.string_id: dl.string for dl in all_lanes}
+            dir_by_id = {dl.string.string_id: dl.direction_class for dl in all_lanes}
             route_pts = [ego_lane_dl.string.samples[ego_lane_dl.string.samples[:, 0] >= -0.5]]
             cur_id = ego_lane_dl.string.string_id
             for _ in range(3):
-                cands = [lk for lk in nav_links if lk.src_id == cur_id and lk.dst_id in by_id]
-                if not cands:
+                cur_str = by_id[cur_id]
+                p_end = cur_str.samples[-1]
+                t_end = cur_str.tangents[-1]
+                raw_cands = [lk for lk in nav_links if lk.src_id == cur_id and lk.dst_id in by_id and dir_by_id.get(lk.dst_id) != "oncoming"]
+                valid_cands: list[tuple[float, NavLink]] = []
+                for lk in raw_cands:
+                    dst_str = by_id[lk.dst_id]
+                    t_dst = dst_str.tangents[0]
+                    # Must continue forward (+x aligned) without abrupt cross-lane/oncoming jumps
+                    if float(t_dst[0]) < 0.72:
+                        continue
+                    p_dst = dst_str.samples[0]
+                    dx = max(0.0, float(p_dst[0] - p_end[0]))
+                    y_proj = float(p_end[1]) + dx * (float(t_end[1]) / max(float(t_end[0]), 0.35))
+                    lat_jump = abs(float(p_dst[1]) - y_proj)
+                    # Also check mid-point stays reasonably aligned with forward ray (prevents swerving into oncoming half!)
+                    p_mid = dst_str.samples[len(dst_str.samples) // 2]
+                    dx_m = max(0.0, float(p_mid[0] - p_end[0]))
+                    y_proj_m = float(p_end[1]) + dx_m * (float(t_end[1]) / max(float(t_end[0]), 0.35))
+                    mid_lat = abs(float(p_mid[1]) - y_proj_m)
+                    if lat_jump > 3.6 or mid_lat > 5.8:
+                        continue
+                    cos_al = float(np.dot(t_end, t_dst))
+                    valid_cands.append((cos_al - 0.30 * lat_jump - 0.08 * mid_lat, lk))
+                if not valid_cands:
                     break
-                # Follow straightest forward continuation aligned with ego (+x), never turning abruptly into a side slip lane!
-                best_lk = max(
-                    cands,
-                    key=lambda lk: float(by_id[lk.dst_id].tangents[0, 0]) - 0.04 * abs(float(by_id[lk.dst_id].samples[0, 1] - by_id[cur_id].samples[-1, 1])),
-                )
+                best_lk = max(valid_cands, key=lambda kv: kv[0])[1]
                 if best_lk.connector_points is not None:
                     route_pts.append(best_lk.connector_points[1:-1])
                 route_pts.append(by_id[best_lk.dst_id].samples)
@@ -967,8 +1144,12 @@ class TemporalHybridRoadExtractor:
             stitched = np.vstack([p for p in route_pts if len(p) >= 2])
             if len(stitched) >= 6:
                 stitched = stitched.copy()
-                bl = np.clip(stitched[:, 0] / 6.0, 0.0, 1.0)
-                stitched[:, 1] = bl * stitched[:, 1] + (1.0 - bl) * 0.0
+                # Smoothly align bumper start ONLY if the ego lane already encompasses y=0 (never manufacture a cross-lane swerve!)
+                y_at_0 = float(stitched[int(np.argmin(np.abs(stitched[:, 0]))), 1])
+                if abs(y_at_0) <= 1.25:
+                    u_bl = np.clip(stitched[:, 0] / 10.0, 0.0, 1.0)
+                    bl = 0.5 - 0.5 * np.cos(math.pi * u_bl)
+                    stitched[:, 1] = bl * stitched[:, 1]
                 c_f = fit_polyakov_bspline(stitched, n_ctrl=8, lam_willmore=0.12, lam_clothoid=0.03, closed=False)
                 ev_f = evaluate_bspline(c_f, n_samples=48, closed=False)
                 ego_route_str = RoadString(0, StringKind.CENTERLINE_OBSERVED, c_f, ev_f["samples"], ev_f["tangents"], ev_f["curvature"], float(ev_f["arc_length"]), width=3.5, confidence=0.95)

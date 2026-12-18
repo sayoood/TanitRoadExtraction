@@ -22,6 +22,7 @@ NOTE ON DATA LICENSING:
 """
 from __future__ import annotations
 
+import argparse
 import gzip
 import hashlib
 import io
@@ -626,6 +627,11 @@ def make_cam_rig(c: dict, scale: float, device: torch.device, crop_top: int = 0)
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--clip-idx", type=int, default=None, help="Optional single clip index (0, 1, or 2) to render")
+    args = parser.parse_args()
+    only_clip_idx = args.clip_idx
+
     t0 = time.time()
     token = os.environ.get("HF_TOKEN")
     assert token, "HF_TOKEN required!"
@@ -739,7 +745,7 @@ def main() -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     preview_dir = out_dir / "previews_v2"
     preview_dir.mkdir(parents=True, exist_ok=True)
-    out_mp4 = out_dir / "tanitroad_realtime_cam_map_extract.mp4"
+    out_mp4 = out_dir / (f"clip{only_clip_idx + 1}.mp4" if only_clip_idx is not None else "tanitroad_realtime_cam_map_extract.mp4")
     writer = imageio.get_writer(str(out_mp4), fps=FPS, codec="libx264", quality=8, macro_block_size=8)
 
     # Spacious, balanced 1920 x 1080 layout:
@@ -758,6 +764,10 @@ def main() -> None:
 
     try:
         for clip_idx, (pretty_title, c, mp4_p) in enumerate(chosen):
+            if only_clip_idx is not None and clip_idx != only_clip_idx:
+                if mp4_p is not None:
+                    mp4_p.unlink(missing_ok=True)
+                continue
             cid, sha = c["meta"]["clip_id"], c["meta"]["sha12"]
             if cid not in calibs or mp4_p is None:
                 continue
@@ -799,7 +809,7 @@ def main() -> None:
                     imgs_in, rig_in = crop_real(t_im, rig)
 
                 if geo is None:
-                    with torch.no_grad(), torch.autocast("cuda", dtype=amp_dtype):
+                    with torch.no_grad(), torch.autocast("cuda", dtype=amp_dtype, enabled=(device.type == "cuda")):
                         geo = blend_model.m1.geometry(rig_in, tuple(imgs_in.shape[-2:]))
 
                 if state is None:
@@ -810,7 +820,7 @@ def main() -> None:
                     dt_t = torch.tensor([dt_s], device=device, dtype=torch.float32)
 
                 tb0 = time.perf_counter()
-                with torch.no_grad(), torch.autocast("cuda", dtype=amp_dtype):
+                with torch.no_grad(), torch.autocast("cuda", dtype=amp_dtype, enabled=(device.type == "cuda")):
                     out_b, state = blend_model.step(imgs_in, rig_in, state, Tp, dt_t, None, geo=geo)
                     if ti > 0:
                         Tc = Tc @ torch.linalg.inv(state["T_used"][0].double())
